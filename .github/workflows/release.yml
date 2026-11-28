@@ -141,10 +141,21 @@ jobs:
 
       - name: Build signed Tauri Windows installers (NSIS & MSI)
         working-directory: ./nismara-companion
+        shell: pwsh
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: npx tauri build
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          # WiX MSI strictly requires numeric-only pre-release identifiers (e.g. 1.0.4-1).
+          # For non-numeric pre-releases like 1.0.4-beta, build NSIS (.exe) only; build both NSIS & MSI for stable versions.
+          if ($env:RELEASE_VERSION -match '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9]+)?$') {
+            Write-Host "Stable/numeric version ($env:RELEASE_VERSION): building NSIS + MSI"
+            npx tauri build --bundles nsis,msi
+          } else {
+            Write-Host "Pre-release version ($env:RELEASE_VERSION): building NSIS (.exe) only (skipping WiX MSI)"
+            npx tauri build --bundles nsis
+          }
 
       - name: Stage clean Windows release artifacts
         shell: pwsh
@@ -281,7 +292,7 @@ jobs:
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: npx tauri build
+        run: npx tauri build --bundles appimage,deb
 
       - name: Stage clean Linux release artifacts
         run: |
