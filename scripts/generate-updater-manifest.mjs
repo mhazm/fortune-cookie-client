@@ -21,7 +21,8 @@ function parseArgs(argv) {
     const key = argv[i];
     if (!key.startsWith("--")) continue;
     const name = key.slice(2);
-    const val = argv[i + 1] && !argv[i + 1].startsWith("--") ? argv[++i] : "true";
+    const hasVal = i + 1 < argv.length && !argv[i + 1].startsWith("--");
+    const val = hasVal ? argv[++i] : "";
     args[name] = val;
   }
   return args;
