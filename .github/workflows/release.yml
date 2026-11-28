@@ -1,4 +1,4 @@
-name: Release Nismara Companion & Tracker
+name: Release Nismara Companion & Tracker (Cloudflare R2)
 
 on:
   push:
@@ -7,37 +7,58 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Tag version for this release (e.g. v1.0.2)'
+        description: 'Tag version for this release (e.g. v1.0.4-beta)'
         required: true
-        default: 'v1.0.2'
+        default: 'v1.0.4-beta'
+      build_linux:
+        description: 'Also build Linux AppImage/deb (for Proton/Wine users)'
+        type: boolean
+        required: false
+        default: true
+      publish_github_bridge:
+        description: 'Bridge release only: also publish latest.json to GitHub Releases so legacy clients migrate to R2'
+        type: boolean
+        required: false
+        default: false
+      release_notes:
+        description: 'Optional release notes shown in Tauri Auto-Updater popup'
+        required: false
+        default: ''
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  build-and-release:
-    permissions:
-      contents: write
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: 'windows-latest'
-            args: ''
-            target: 'x86_64-pc-windows-msvc'
-          - platform: 'ubuntu-22.04'
-            args: ''
-            target: 'x86_64-unknown-linux-gnu'
-          - platform: 'macos-latest'
-            args: ''
-            target: 'aarch64-apple-darwin'
-          - platform: 'macos-13'
-            args: ''
-            target: 'x86_64-apple-darwin'
-
-    runs-on: ${{ matrix.platform }}
-
+  build-windows:
+    name: Build Windows (DLL + Companion Installer)
+    runs-on: windows-latest
+    outputs:
+      release_tag: ${{ steps.meta.outputs.tag }}
+      release_version: ${{ steps.meta.outputs.version }}
     steps:
+      - name: Resolve release tag
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          REF_NAME: ${{ github.ref_name }}
+        shell: pwsh
+        run: |
+          $tag = if ($env:EVENT_NAME -eq "workflow_dispatch") {
+            $env:INPUT_TAG.Trim()
+          } else {
+            $env:REF_NAME.Trim()
+          }
+          if (-not $tag.StartsWith("v")) { $tag = "v$tag" }
+          $ver = $tag.TrimStart("v")
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Building Nismara Companion release $tag (semver: $ver)"
+
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
@@ -50,38 +71,173 @@ jobs:
           cache: 'npm'
           cache-dependency-path: 'nismara-companion/package-lock.json'
 
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-
-      - name: Rust Cache
-        uses: swatinem/rust-cache@v2
-        with:
-          workspaces: 'nismara-companion/src-tauri -> target'
-
-      # Ensure companion resources folders, Ultralight runtime, and placeholder DLL exist across all platforms
-      - name: Prepare Companion resources directory
+      - name: Ensure Rust stable toolchain
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path "nismara-companion/resources"
-          New-Item -ItemType Directory -Force -Path "nismara-companion/src-tauri/resources/runtime"
+          rustup default stable
+          rustup target add x86_64-pc-windows-msvc
+          rustc --version
+          cargo --version
+
+      - name: Cache Cargo & Rust target (Windows)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            nismara-companion/src-tauri/target/
+          key: windows-cargo-${{ hashFiles('nismara-companion/src-tauri/Cargo.lock') }}
+          restore-keys: |
+            windows-cargo-
+
+      - name: Build Phone UI bundle (in-game iPhone 16 WebUI)
+        if: hashFiles('phone-ui/package.json') != ''
+        working-directory: ./phone-ui
+        shell: pwsh
+        run: |
+          npm ci
+          npm run build
+          $dest = "../nismara-companion/src-tauri/resources/web-ui"
+          if (Test-Path $dest) { Remove-Item -Recurse -Force $dest }
+          New-Item -ItemType Directory -Force -Path $dest | Out-Null
+          Copy-Item -Path "dist/*" -Destination $dest -Recurse -Force
+
+      - name: Prepare Ultralight runtime & build NismaraTracker.dll (Windows x64)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "nismara-companion/src-tauri/resources/runtime" | Out-Null
           if (Test-Path "vendor/ultralight/bin") {
             Copy-Item -Path "vendor/ultralight/bin/*" -Destination "nismara-companion/src-tauri/resources/runtime" -Force
           }
           if (Test-Path "vendor/ultralight/resources") {
             Copy-Item -Path "vendor/ultralight/resources/*" -Destination "nismara-companion/src-tauri/resources/runtime" -Force
           }
-          if (!(Test-Path "nismara-companion/resources/NismaraTracker.dll")) {
-            New-Item -ItemType File -Force -Path "nismara-companion/resources/NismaraTracker.dll"
+
+          cmake -B build -S . -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --config Release
+
+          $builtDll = if (Test-Path "bin/Release/NismaraTracker.dll") {
+            "bin/Release/NismaraTracker.dll"
+          } elseif (Test-Path "bin/NismaraTracker.dll") {
+            "bin/NismaraTracker.dll"
+          } else {
+            $null
           }
-          if (!(Test-Path "nismara-companion/src-tauri/resources/NismaraTracker.dll")) {
-            New-Item -ItemType File -Force -Path "nismara-companion/src-tauri/resources/NismaraTracker.dll"
+          if (-not $builtDll) {
+            Write-Error "NismaraTracker.dll not found after CMake Release build!"
+            exit 1
           }
 
-      # Linux-specific build dependencies for Tauri v2
-      - name: Install Linux system dependencies
-        if: matrix.platform == 'ubuntu-22.04'
+          New-Item -ItemType Directory -Force -Path "nismara-companion/resources" | Out-Null
+          Copy-Item -Path $builtDll -Destination "nismara-companion/resources/NismaraTracker.dll" -Force
+          Copy-Item -Path $builtDll -Destination "nismara-companion/src-tauri/resources/NismaraTracker.dll" -Force
+          Write-Host "Bundled NismaraTracker.dll ($((Get-Item $builtDll).Length) bytes)"
+
+      - name: Install Companion frontend dependencies
+        working-directory: ./nismara-companion
+        run: npm ci
+
+      - name: Build signed Tauri Windows installers (NSIS & MSI)
+        working-directory: ./nismara-companion
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: npx tauri build
+
+      - name: Stage clean Windows release artifacts
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          $out = "dist-windows"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+
+          $nsisDir = "nismara-companion/src-tauri/target/release/bundle/nsis"
+          $msiDir = "nismara-companion/src-tauri/target/release/bundle/msi"
+
+          $nsisExe = Get-ChildItem -Path $nsisDir -Filter "*-setup.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($nsisExe) {
+            $cleanExe = "Nismara-Companion_${ver}_x64-setup.exe"
+            Copy-Item $nsisExe.FullName (Join-Path $out $cleanExe) -Force
+            if (Test-Path "$($nsisExe.FullName).sig") {
+              Copy-Item "$($nsisExe.FullName).sig" (Join-Path $out "$cleanExe.sig") -Force
+            }
+          } else {
+            Write-Error "NSIS installer (*-setup.exe) not found in $nsisDir"
+            exit 1
+          }
+
+          $msi = Get-ChildItem -Path $msiDir -Filter "*.msi" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($msi) {
+            $cleanMsi = "Nismara-Companion_${ver}_x64.msi"
+            Copy-Item $msi.FullName (Join-Path $out $cleanMsi) -Force
+            if (Test-Path "$($msi.FullName).sig") {
+              Copy-Item "$($msi.FullName).sig" (Join-Path $out "$cleanMsi.sig") -Force
+            }
+          }
+
+          Copy-Item "nismara-companion/src-tauri/resources/NismaraTracker.dll" (Join-Path $out "NismaraTracker.dll") -Force
+          Get-ChildItem $out | Format-Table Name, Length
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: dist-windows/
+          retention-days: 3
+
+      - name: Upload compiled NismaraTracker.dll for Linux Proton bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: nismara-tracker-dll
+          path: nismara-companion/src-tauri/resources/NismaraTracker.dll
+          retention-days: 1
+
+  build-linux:
+    name: Build Linux (AppImage + deb with real Windows DLL for Proton/Wine)
+    needs: build-windows
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.build_linux == true }}
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Download real NismaraTracker.dll from Windows build
+        uses: actions/download-artifact@v4
+        with:
+          name: nismara-tracker-dll
+          path: nismara-companion/src-tauri/resources
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'npm'
+          cache-dependency-path: 'nismara-companion/package-lock.json'
+
+      - name: Ensure Rust stable toolchain
+        run: |
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: Cache Cargo & Rust target (Linux)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            nismara-companion/src-tauri/target/
+          key: linux-cargo-${{ hashFiles('nismara-companion/src-tauri/Cargo.lock') }}
+          restore-keys: |
+            linux-cargo-
+
+      - name: Install Linux Tauri v2 system dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -95,64 +251,194 @@ jobs:
             libayatana-appindicator3-dev \
             librsvg2-dev
 
-      # Windows-specific step: Build native C++ NismaraTracker.dll and bundle into Companion
-      - name: Build NismaraTracker.dll (Windows x64)
-        if: matrix.platform == 'windows-latest'
-        shell: pwsh
+      - name: Build Phone UI bundle (in-game iPhone 16 WebUI)
+        if: hashFiles('phone-ui/package.json') != ''
+        working-directory: ./phone-ui
         run: |
-          cmake -B build -S . -DCMAKE_BUILD_TYPE=Release
-          cmake --build build --config Release
-          New-Item -ItemType Directory -Force -Path "nismara-companion/resources"
-          New-Item -ItemType Directory -Force -Path "nismara-companion/src-tauri/resources"
-          $builtDll = if (Test-Path "bin/Release/NismaraTracker.dll") { "bin/Release/NismaraTracker.dll" } elseif (Test-Path "bin/NismaraTracker.dll") { "bin/NismaraTracker.dll" } else { $null }
-          if ($builtDll) {
-            Copy-Item -Path $builtDll -Destination "nismara-companion/resources/NismaraTracker.dll" -Force
-            Copy-Item -Path $builtDll -Destination "nismara-companion/src-tauri/resources/NismaraTracker.dll" -Force
-            Write-Host "Successfully compiled NismaraTracker.dll and copied to both companion resources directories."
-          } else {
-            Write-Error "NismaraTracker.dll not found after build!"
-          }
+          npm ci
+          npm run build
+          rm -rf ../nismara-companion/src-tauri/resources/web-ui
+          mkdir -p ../nismara-companion/src-tauri/resources/web-ui
+          cp -r dist/* ../nismara-companion/src-tauri/resources/web-ui/
 
-      - name: Install frontend dependencies
+      - name: Prepare Companion resources for Linux bundle
+        run: |
+          mkdir -p nismara-companion/src-tauri/resources/runtime
+          if [ -d "vendor/ultralight/bin" ]; then
+            cp -f vendor/ultralight/bin/* nismara-companion/src-tauri/resources/runtime/ || true
+          fi
+          if [ -d "vendor/ultralight/resources" ]; then
+            cp -f vendor/ultralight/resources/* nismara-companion/src-tauri/resources/runtime/ || true
+          fi
+          ls -lh nismara-companion/src-tauri/resources/NismaraTracker.dll
+
+      - name: Install Companion frontend dependencies
         working-directory: ./nismara-companion
         run: npm ci
 
-      - name: Build Tauri Application & Generate Auto-Update Assets
-        uses: tauri-apps/tauri-action@v0
+      - name: Build signed Tauri Linux bundles (AppImage & deb)
+        working-directory: ./nismara-companion
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        with:
-          projectPath: ./nismara-companion
-          tagName: ${{ github.ref_name || inputs.release_tag }}
-          releaseName: 'Nismara Companion ${{ github.ref_name || inputs.release_tag }}'
-          releaseBody: |
-            Official Release of Nismara Companion & NismaraTracker In-Game Plugin.
-            
-            ### Included Components:
-            - **Nismara Companion Desktop App** (Windows `.exe`, Linux `.AppImage` / `.deb`, macOS `.dmg`)
-            - **NismaraTracker.dll** (In-Game C++ Telemetry Plugin for ETS2 & ATS)
-            
-            ### Auto-Update:
-            Existing desktop installations will automatically detect and install this release via GitHub CDN.
-          releaseDraft: false
-          prerelease: false
-          args: ${{ matrix.args }}
+        run: npx tauri build
 
-      # Upload standalone NismaraTracker.dll directly as GitHub Release Asset
-      - name: Upload standalone NismaraTracker.dll to Release
-        if: matrix.platform == 'windows-latest'
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        shell: pwsh
+      - name: Stage clean Linux release artifacts
         run: |
-          $tag = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { "${{ inputs.release_tag }}" }
-          if (Test-Path "bin/Release/NismaraTracker.dll") {
-            gh release upload "$tag" "bin/Release/NismaraTracker.dll" --clobber
-            Write-Host "Uploaded standalone NismaraTracker.dll to release $tag"
-          } elseif (Test-Path "bin/NismaraTracker.dll") {
-            gh release upload "$tag" "bin/NismaraTracker.dll" --clobber
-            Write-Host "Uploaded standalone NismaraTracker.dll to release $tag"
-          }
+          VER="${{ needs.build-windows.outputs.release_version }}"
+          OUT="dist-linux"
+          mkdir -p "$OUT"
 
+          APPIMAGE=$(find nismara-companion/src-tauri/target/release/bundle/appimage -maxdepth 1 -name '*.AppImage' | head -n 1)
+          if [ -n "$APPIMAGE" ]; then
+            CLEAN_APPIMAGE="Nismara-Companion_${VER}_amd64.AppImage"
+            cp -f "$APPIMAGE" "$OUT/$CLEAN_APPIMAGE"
+            if [ -f "${APPIMAGE}.sig" ]; then
+              cp -f "${APPIMAGE}.sig" "$OUT/${CLEAN_APPIMAGE}.sig"
+            fi
+          fi
+
+          DEB=$(find nismara-companion/src-tauri/target/release/bundle/deb -maxdepth 1 -name '*.deb' | head -n 1)
+          if [ -n "$DEB" ]; then
+            cp -f "$DEB" "$OUT/Nismara-Companion_${VER}_amd64.deb"
+          fi
+
+          ls -lh "$OUT"
+
+      - name: Upload Linux release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: dist-linux/
+          retention-days: 3
+
+  publish-r2:
+    name: Publish Release & Updater Manifest to Cloudflare R2
+    needs: [build-windows, build-linux]
+    if: ${{ always() && needs.build-windows.result == 'success' && (needs.build-linux.result == 'success' || needs.build-linux.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout manifest generator script
+        uses: actions/checkout@v4
+
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-windows
+          path: release-staging/windows
+
+      - name: Download Linux artifacts (if built)
+        if: ${{ needs.build-linux.result == 'success' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: release-linux
+          path: release-staging/linux
+
+      - name: Generate Tauri v2 latest.json & version.json
+        env:
+          RELEASE_TAG: ${{ needs.build-windows.outputs.release_tag }}
+          RELEASE_NOTES: ${{ inputs.release_notes }}
+          R2_PUBLIC_BASE_URL: ${{ secrets.R2_PUBLIC_BASE_URL || vars.R2_PUBLIC_BASE_URL || 'https://releases.nismara.web.id' }}
+        run: |
+          node scripts/generate-updater-manifest.mjs \
+            --tag "$RELEASE_TAG" \
+            --base-url "$R2_PUBLIC_BASE_URL" \
+            --artifacts-dir "./release-staging" \
+            --out-dir "./release-manifests" \
+            --notes "$RELEASE_NOTES"
+          cat release-manifests/latest.json
+          cat release-manifests/version.json
+
+      - name: Upload versioned binaries & manifests to Cloudflare R2
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_PUBLIC_BASE_URL: ${{ secrets.R2_PUBLIC_BASE_URL || vars.R2_PUBLIC_BASE_URL || 'https://releases.nismara.web.id' }}
+          RELEASE_TAG: ${{ needs.build-windows.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          ENDPOINT="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
+
+          # 1. Upload immutable versioned artifacts under /<tag>/
+          find release-staging -type f | while IFS= read -r file; do
+            fname=$(basename "$file")
+            echo "Uploading ${RELEASE_TAG}/${fname} ..."
+            aws s3 cp "$file" "s3://${R2_BUCKET}/${RELEASE_TAG}/${fname}" \
+              --endpoint-url "$ENDPOINT" \
+              --cache-control "public, max-age=31536000, immutable"
+          done
+
+          # 2. Update stable convenience download links under /latest/
+          SETUP_EXE=$(find release-staging/windows -maxdepth 1 -name '*-setup.exe' | head -n 1)
+          if [ -n "$SETUP_EXE" ]; then
+            aws s3 cp "$SETUP_EXE" "s3://${R2_BUCKET}/latest/Nismara-Companion-Setup.exe" \
+              --endpoint-url "$ENDPOINT" \
+              --cache-control "public, max-age=300, must-revalidate"
+          fi
+
+          DLL_FILE="release-staging/windows/NismaraTracker.dll"
+          if [ -f "$DLL_FILE" ]; then
+            aws s3 cp "$DLL_FILE" "s3://${R2_BUCKET}/latest/NismaraTracker.dll" \
+              --endpoint-url "$ENDPOINT" \
+              --cache-control "public, max-age=300, must-revalidate"
+          fi
+
+          APPIMAGE=$(find release-staging -type f -name '*.AppImage' | head -n 1 || true)
+          if [ -n "$APPIMAGE" ]; then
+            aws s3 cp "$APPIMAGE" "s3://${R2_BUCKET}/latest/Nismara-Companion.AppImage" \
+              --endpoint-url "$ENDPOINT" \
+              --cache-control "public, max-age=300, must-revalidate"
+          fi
+
+          # 3. Publish uncached Tauri updater manifests LAST (atomic flip)
+          aws s3 cp "release-manifests/version.json" "s3://${R2_BUCKET}/version.json" \
+            --endpoint-url "$ENDPOINT" \
+            --content-type "application/json" \
+            --cache-control "no-cache, max-age=0, must-revalidate"
+
+          aws s3 cp "release-manifests/latest.json" "s3://${R2_BUCKET}/latest.json" \
+            --endpoint-url "$ENDPOINT" \
+            --content-type "application/json" \
+            --cache-control "no-cache, max-age=0, must-revalidate"
+
+          echo "Published ${RELEASE_TAG} to ${R2_PUBLIC_BASE_URL}/latest.json"
+
+      - name: Upload generated manifests for optional GitHub bridge
+        if: ${{ inputs.publish_github_bridge == true }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-manifests
+          path: release-manifests/
+          retention-days: 1
+
+  publish-github-bridge:
+    name: Bridge GitHub Release (one-time migration from v1.0.4-beta)
+    needs: [build-windows, publish-r2]
+    if: ${{ inputs.publish_github_bridge == true }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download R2 latest.json manifest
+        uses: actions/download-artifact@v4
+        with:
+          name: release-manifests
+          path: release-manifests
+
+      - name: Create/update GitHub Release with R2-pointing latest.json
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.build-windows.outputs.release_tag }}
+          R2_PUBLIC_BASE_URL: ${{ secrets.R2_PUBLIC_BASE_URL || vars.R2_PUBLIC_BASE_URL || 'https://releases.nismara.web.id' }}
+        run: |
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-manifests/latest.json --clobber --repo "${{ github.repository }}"
+          else
+            gh release create "$TAG" release-manifests/latest.json \
+              --repo "${{ github.repository }}" \
+              --title "Nismara Companion ${TAG} (Migration Bridge)" \
+              --notes "Bridge release redirecting legacy auto-updaters to Cloudflare R2 (${R2_PUBLIC_BASE_URL})."
+          fi
