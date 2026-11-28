@@ -181,6 +181,9 @@ struct DriverAccountProfile {
     int active_fleet_index{-1};
     std::string active_fleet_match_reason{"No vehicle matched"};
     std::string manual_override_fleet_number{};
+
+    // Public Discord Application Client ID for In-Game Rich Presence (from /api/tracker/me)
+    std::string discord_rpc_client_id{};
 };
 
 /**
@@ -190,6 +193,32 @@ struct RoutePoint {
     int32_t x{0};
     int32_t z{0};
     uint8_t spd{0};
+};
+
+/**
+ * @brief Normalized Coach / Bus stop entry matching MongoDB `jobhistories.stops[]`
+ *        plus per-stop schedule punctuality & satisfaction metrics.
+ */
+struct CoachStopInfo {
+    uint32_t progressive{0};
+    bool is_last_stop{false};
+    std::string in_game_id{};
+    std::string name{};
+    std::string type{"city"};
+    std::string type_name{"City"};
+    uint32_t passengers_in{0};
+    uint32_t passengers_out{0};
+    float driven_distance_km{0.0f};
+    uint32_t planned_distance_km{0};
+    int64_t in_game_time_end{0};
+    std::string real_time_end{};
+    uint32_t departure_planned{0};
+    uint32_t departure_actual{0};
+    uint32_t arrival_planned{0};
+    uint32_t arrival_actual{0};
+    int32_t delay_minutes{0};
+    bool on_time{true};
+    float satisfaction_at_stop{-1.0f};
 };
 
 /**
@@ -290,6 +319,41 @@ struct TelemetrySnapshot {
     std::string job_market{};
     bool is_special_job{false};
     std::string last_job_status{"No Active Contract"};
+
+    // Job Category & ETS2 Coaches DLC State
+    std::string job_category{"truck"}; // "truck" | "car" | "coach"
+    std::string coach_route_fingerprint{};
+    uint32_t coach_stages_count{0};
+    uint32_t coach_current_stage{0};
+    uint32_t coach_total_passengers{0};
+    std::vector<CoachStopInfo> coach_stops{};
+    float coach_stage_start_driven_km{0.0f};
+    float coach_satisfaction{1.0f};     // 0.0 - 1.0 live average satisfaction
+    float coach_min_satisfaction{1.0f}; // 0.0 - 1.0 lowest satisfaction during trip
+    bool coach_has_satisfaction_sample{false};
+
+    // Universal Speed Cooldown (20s Race Miles / 10s Invalid) & Avg Speed
+    float speed_grace_limit_sec{20.0f};
+    float invalid_grace_limit_sec{10.0f};
+    float overspeed_continuous_sec{0.0f};
+    float max_continuous_overspeed_sec{0.0f};
+    bool sustained_race_miles{false};
+    float invalid_speed_continuous_sec{0.0f};
+    float max_continuous_invalid_sec{0.0f};
+    bool sustained_invalid_stats{false};
+    double job_speed_weighted_sum{0.0};
+    double job_speed_sample_sec{0.0};
+    float job_average_speed_kmh{0.0f};
+
+    // Ride Comfort / G-Force Analytics
+    float current_lateral_g{0.0f};
+    float current_longitudinal_g{0.0f};
+    float max_lateral_g{0.0f};
+    float max_braking_g{0.0f};
+    int32_t harsh_braking_count{0};
+    int32_t sharp_turn_count{0};
+    int32_t hard_accel_count{0};
+    float comfort_score{100.0f};
 
     // Live Job Session Tracking for `nismara-tracker-server` (`jobhistories`)
     std::string active_job_db_id{};         // Auto-incremented jobId ("1", "2", ...) from server
@@ -397,6 +461,11 @@ struct TelemetrySnapshot {
     int32_t last_receipt_stars_fines{0};
     int32_t last_receipt_stars_total{0};
     std::string last_receipt_disqualify_reason{};
+    std::string last_receipt_job_category{"truck"};
+    float last_receipt_passenger_satisfaction{0.0f};
+    float last_receipt_punctuality_rate{100.0f};
+    float last_receipt_comfort_score{100.0f};
+    int32_t last_receipt_total_passengers{0};
 };
 
 /**

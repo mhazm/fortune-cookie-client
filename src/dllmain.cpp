@@ -3,11 +3,14 @@
 
 #include "core/api_client.hpp"
 #include "core/config_manager.hpp"
+#include "core/logger.hpp"
 #include "hooks/dx11_hook.hpp"
 
 namespace {
 
-LONG WINAPI NismaraCrashHandler(EXCEPTION_POINTERS* /*pExceptionInfo*/) {
+LONG WINAPI NismaraCrashHandler(EXCEPTION_POINTERS* pExceptionInfo) {
+    // Write structured crash report (faulting DLL + offset + active job) before termination
+    nismara::core::Logger::Instance().WriteCrashReport(pExceptionInfo);
     // Attempt emergency synchronous checkpoint dispatch before Windows terminates the process
     nismara::core::ApiClient::Instance().EmergencyFlushCheckpoint();
     return EXCEPTION_CONTINUE_SEARCH;

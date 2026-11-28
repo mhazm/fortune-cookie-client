@@ -1,12 +1,21 @@
 #include "core/api_client.hpp"
+#include "core/client_security.hpp"
 #include "core/config_manager.hpp"
+#include "core/discord_rpc.hpp"
+#include "core/logger.hpp"
 #include "core/telemetry_state.hpp"
 #include "ui/texture_manager.hpp"
+
+#ifndef NISMARA_VERSION
+#define NISMARA_VERSION "1.0.4-beta"
+#endif
 
 #include <windows.h>
 #include <winhttp.h>
 #include "json.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <ctime>
 #include <fstream>
 #include <vector>
@@ -39,12 +48,7 @@ std::string GetLocalTimeString() {
 
 void LogDebugToFile(const std::string& msg) {
     try {
-        const auto dir = ConfigManager::Instance().GetGameUserDataDirectory();
-        if (dir.empty()) return;
-        std::ofstream ofs(dir / "nismara_tracker_debug.log", std::ios::app);
-        if (ofs.is_open()) {
-            ofs << "[" << GetLocalTimeString() << "] " << msg << "\n";
-        }
+        Logger::Instance().Info("API", msg);
     } catch (...) {}
 }
 
@@ -109,6 +113,88 @@ bool SafeJsonBool(const nlohmann::json& j, const char* key, bool def = false) {
     return def;
 }
 
+nlohmann::json SerializeCoachStops(const std::vector<CoachStopInfo>& stops) {
+    nlohmann::json arr = nlohmann::json::array();
+    for (const auto& st : stops) {
+        nlohmann::json item = {
+            {"progressive", st.progressive},
+            {"isLastStop", st.is_last_stop},
+            {"inGameId", st.in_game_id},
+            {"name", st.name},
+            {"type", st.type},
+            {"typeName", st.type_name},
+            {"passengersIn", st.passengers_in},
+            {"passengersOut", st.passengers_out},
+            {"drivenDistanceKm", std::round(st.driven_distance_km)},
+            {"plannedDistanceKm", st.planned_distance_km},
+            {"inGameTimeEnd", st.in_game_time_end > 0 ? nlohmann::json(st.in_game_time_end) : nlohmann::json(nullptr)},
+            {"realTimeEnd", !st.real_time_end.empty() ? nlohmann::json(st.real_time_end) : nlohmann::json(nullptr)},
+            {"departurePlanned", st.departure_planned > 0 ? nlohmann::json(st.departure_planned) : nlohmann::json(nullptr)},
+            {"departureActual", st.departure_actual > 0 ? nlohmann::json(st.departure_actual) : nlohmann::json(nullptr)},
+            {"arrivalPlanned", st.arrival_planned > 0 ? nlohmann::json(st.arrival_planned) : nlohmann::json(nullptr)},
+            {"arrivalActual", st.arrival_actual > 0 ? nlohmann::json(st.arrival_actual) : nlohmann::json(nullptr)},
+            {"delayMinutes", st.delay_minutes},
+            {"onTime", st.on_time}
+        };
+        if (st.satisfaction_at_stop >= 0.0f) {
+            item["satisfactionAtStop"] = st.satisfaction_at_stop;
+        }
+        arr.push_back(std::move(item));
+    }
+    return arr;
+}
+
+std::vector<CoachStopInfo> DeserializeCoachStops(const nlohmann::json& arr) {
+    std::vector<CoachStopInfo> stops;
+    if (!arr.is_array()) return stops;
+    for (const auto& item : arr) {
+        if (!item.is_object()) continue;
+        CoachStopInfo st;
+        st.progressive = static_cast<uint32_t>(SafeJsonInt32(item, "progressive", static_cast<int32_t>(stops.size())));
+        st.is_last_stop = SafeJsonBool(item, "isLastStop", false);
+        st.in_game_id = SafeJsonString(item, "inGameId", "");
+        st.name = SafeJsonString(item, "name", "Stop");
+        st.type = SafeJsonString(item, "type", "city");
+        st.type_name = SafeJsonString(item, "typeName", "City");
+        st.passengers_in = static_cast<uint32_t>(std::max(0, SafeJsonInt32(item, "passengersIn", 0)));
+        st.passengers_out = static_cast<uint32_t>(std::max(0, SafeJsonInt32(item, "passengersOut", 0)));
+        st.driven_distance_km = static_cast<float>(SafeJsonDouble(item, "drivenDistanceKm", 0.0));
+        st.planned_distance_km = static_cast<uint32_t>(std::max(0, SafeJsonInt32(item, "plannedDistanceKm", 0)));
+        st.in_game_time_end = SafeJsonInt64(item, "inGameTimeEnd", 0);
+        st.real_time_end = SafeJsonString(item, "realTimeEnd", "");
+        st.departure_planned = static_cast<uint32_t>(std::max(0, SafeJsonInt32(item, "departurePlanned", 0)));
+        st.departure_actual = static_cast<uint32_t>(std::max(0, SafeJsonInt32(item, "departureActual", 0)));
+        st.arrival_planned = static_cast<uint32_t>(std::max(0, SafeJsonInt32(item, "arrivalPlanned", 0)));
+        st.arrival_actual = static_cast<uint32_t>(std::max(0, SafeJsonInt32(item, "arrivalActual", 0)));
+        st.delay_minutes = SafeJsonInt32(item, "delayMinutes", 0);
+        st.on_time = SafeJsonBool(item, "onTime", true);
+        st.satisfaction_at_stop = static_cast<float>(SafeJsonDouble(item, "satisfactionAtStop", -1.0));
+        stops.push_back(std::move(st));
+    }
+    return stops;
+}
+
+std::string ResolveActiveGameLabel(const std::string& hint_game_id = "") {
+    std::string gid = hint_game_id;
+    std::string gname;
+    if (gid.empty()) {
+        const auto snap = TelemetryState::Instance().GetSnapshot();
+        gid = snap.game_id;
+        gname = snap.game_name;
+    }
+    std::string low = gid;
+    std::transform(low.begin(), low.end(), low.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    if (low == "amtrucks" || low == "ats" || low == "2") {
+        return "American Truck Simulator";
+    }
+    if (low == "eut2" || low == "ets2" || low == "1") {
+        return "Euro Truck Simulator 2";
+    }
+    return gname;
+}
+
 } // namespace
 
 ApiClient& ApiClient::Instance() {
@@ -124,6 +210,88 @@ void ApiClient::SetWallpaperStatus(const std::string& msg) {
 std::string ApiClient::GetWallpaperDownloadStatus() const {
     std::lock_guard<std::mutex> lock(status_mutex_);
     return wallpaper_status_;
+}
+
+void ApiClient::EnqueueTask(std::function<void()> fn) {
+    if (shutting_down_.load() || !fn) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        if (shutting_down_.load()) {
+            return;
+        }
+        if (!task_worker_.joinable()) {
+            task_worker_ = std::thread(&ApiClient::TaskWorkerLoop, this);
+        }
+        // Bound queue size safely so offline retries never grow unbounded in RAM
+        if (task_queue_.size() < 64) {
+            task_queue_.push_back(std::move(fn));
+        }
+    }
+    queue_cv_.notify_one();
+}
+
+void ApiClient::EnqueueLiveTask(std::function<void()> fn) {
+    if (shutting_down_.load() || !fn) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(live_mutex_);
+        if (shutting_down_.load()) {
+            return;
+        }
+        if (!live_worker_.joinable()) {
+            live_worker_ = std::thread(&ApiClient::LiveWorkerLoop, this);
+        }
+        // Keep only the freshest live GPS packet (drop stale ping if worker is busy)
+        pending_live_task_ = std::move(fn);
+    }
+    live_cv_.notify_one();
+}
+
+void ApiClient::TaskWorkerLoop() {
+    while (true) {
+        std::function<void()> task;
+        {
+            std::unique_lock<std::mutex> lock(queue_mutex_);
+            queue_cv_.wait(lock, [this]() {
+                return shutting_down_.load() || !task_queue_.empty();
+            });
+            if (shutting_down_.load() && task_queue_.empty()) {
+                return;
+            }
+            task = std::move(task_queue_.front());
+            task_queue_.pop_front();
+        }
+        try {
+            if (task) {
+                task();
+            }
+        } catch (...) {}
+    }
+}
+
+void ApiClient::LiveWorkerLoop() {
+    while (true) {
+        std::function<void()> task;
+        {
+            std::unique_lock<std::mutex> lock(live_mutex_);
+            live_cv_.wait(lock, [this]() {
+                return shutting_down_.load() || static_cast<bool>(pending_live_task_);
+            });
+            if (shutting_down_.load()) {
+                return;
+            }
+            task = std::move(pending_live_task_);
+            pending_live_task_ = nullptr;
+        }
+        try {
+            if (task) {
+                task();
+            }
+        } catch (...) {}
+    }
 }
 
 void ApiClient::SyncAccountAsync() {
@@ -148,18 +316,13 @@ void ApiClient::SyncAccountAsync() {
         acc.status_message = "Menyinkronkan dengan Nismara Cloud...";
     });
 
-    std::lock_guard<std::mutex> lock(thread_mutex_);
-    if (worker_thread_.joinable()) {
-        worker_thread_.join();
-    }
-
-    worker_thread_ = std::thread(
-        &ApiClient::ExecuteSyncWorker,
-        this,
-        cfg.api_base_url,
-        cfg.driver_token,
-        cfg.steam_id,
-        snap.game_id);
+    std::string base_url = cfg.api_base_url;
+    std::string token = cfg.driver_token;
+    std::string steam_id = cfg.steam_id;
+    std::string game_id = snap.game_id;
+    EnqueueTask([this, base_url = std::move(base_url), token = std::move(token), steam_id = std::move(steam_id), game_id = std::move(game_id)]() mutable {
+        ExecuteSyncWorker(std::move(base_url), std::move(token), std::move(steam_id), std::move(game_id));
+    });
 }
 
 void ApiClient::DownloadWallpaperFromUrlAsync(
@@ -178,17 +341,9 @@ void ApiClient::DownloadWallpaperFromUrlAsync(
 
     SetWallpaperStatus("Downloading wallpaper...");
 
-    std::lock_guard<std::mutex> lock(thread_mutex_);
-    if (wallpaper_thread_.joinable()) {
-        wallpaper_thread_.join();
-    }
-
-    wallpaper_thread_ = std::thread(
-        &ApiClient::ExecuteWallpaperDownloadWorker,
-        this,
-        url,
-        apply_lockscreen,
-        apply_homescreen);
+    EnqueueTask([this, url, apply_lockscreen, apply_homescreen]() {
+        ExecuteWallpaperDownloadWorker(url, apply_lockscreen, apply_homescreen);
+    });
 }
 
 void ApiClient::DisconnectAccount() {
@@ -201,24 +356,22 @@ void ApiClient::DisconnectAccount() {
 
 void ApiClient::Shutdown() {
     shutting_down_.store(true);
-    std::lock_guard<std::mutex> lock(thread_mutex_);
-    if (worker_thread_.joinable()) {
-        worker_thread_.join();
+    {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        task_queue_.clear();
     }
-    if (job_thread_.joinable()) {
-        job_thread_.join();
+    queue_cv_.notify_all();
+    {
+        std::lock_guard<std::mutex> lock(live_mutex_);
+        pending_live_task_ = nullptr;
     }
-    if (checkpoint_thread_.joinable()) {
-        checkpoint_thread_.join();
+    live_cv_.notify_all();
+
+    if (task_worker_.joinable()) {
+        task_worker_.join();
     }
-    if (live_telemetry_thread_.joinable()) {
-        live_telemetry_thread_.join();
-    }
-    if (points_thread_.joinable()) {
-        points_thread_.join();
-    }
-    if (wallpaper_thread_.joinable()) {
-        wallpaper_thread_.join();
+    if (live_worker_.joinable()) {
+        live_worker_.join();
     }
 }
 
@@ -242,6 +395,10 @@ void ApiClient::PostJobStartAsync(const JobStartRequest& req) {
         {"gameId", req.game_id},
         {"gameMode", req.game_mode},
         {"marketType", req.market_type},
+        {"jobCategory", req.job_category},
+        {"coachRouteFingerprint", req.coach_route_fingerprint},
+        {"totalPassengers", req.total_passengers},
+        {"stops", SerializeCoachStops(req.stops)},
         {"sourceCity", req.source_city},
         {"destinationCity", req.destination_city},
         {"sourceCompany", req.source_company},
@@ -269,16 +426,10 @@ void ApiClient::PostJobStartAsync(const JobStartRequest& req) {
         }}
     };
 
-    std::lock_guard<std::mutex> lock(thread_mutex_);
-    if (job_thread_.joinable()) {
-        job_thread_.join();
-    }
-    job_thread_ = std::thread(
-        &ApiClient::ExecuteJobPostWorker,
-        this,
-        "/api/tracker/jobs/start",
-        body.dump(),
-        "start");
+    std::string payload = body.dump();
+    EnqueueTask([this, payload = std::move(payload)]() mutable {
+        ExecuteJobPostWorker("/api/tracker/jobs/start", std::move(payload), "start");
+    });
 }
 
 void ApiClient::PostJobCompleteAsync(const JobCompleteRequest& req) {
@@ -309,6 +460,28 @@ void ApiClient::PostJobCompleteAsync(const JobCompleteRequest& req) {
         {"jobId", req.job_id},
         {"gameId", req.game_id},
         {"gameMode", req.game_mode},
+        {"jobCategory", req.job_category},
+        {"totalPassengers", req.total_passengers},
+        {"stops", SerializeCoachStops(req.stops)},
+        {"passengerSatisfaction", req.passenger_satisfaction},
+        {"minPassengerSatisfaction", req.min_passenger_satisfaction},
+        {"averageSpeedKmh", req.average_speed_kmh},
+        {"speedCompliance", {
+            {"sustainedRaceMiles", req.sustained_race_miles},
+            {"sustainedInvalidStats", req.sustained_invalid_stats},
+            {"maxContinuousOverspeedSec", req.max_continuous_overspeed_sec},
+            {"maxContinuousInvalidSec", req.max_continuous_invalid_sec},
+            {"speedGraceWindowSec", req.speed_grace_window_sec},
+            {"invalidGraceWindowSec", req.invalid_grace_window_sec}
+        }},
+        {"comfort", {
+            {"comfortScore", req.comfort_score},
+            {"maxLateralG", req.max_lateral_g},
+            {"maxBrakingG", req.max_braking_g},
+            {"harshBrakingCount", req.harsh_braking_count},
+            {"sharpTurnCount", req.sharp_turn_count},
+            {"hardAccelCount", req.hard_accel_count}
+        }},
         {"distanceKm", req.distance_km},
         {"durationSeconds", req.duration_seconds},
         {"fuelUsedL", req.fuel_used_liters},
@@ -358,16 +531,10 @@ void ApiClient::PostJobCompleteAsync(const JobCompleteRequest& req) {
         body["routePath"] = pts_arr;
     }
 
-    std::lock_guard<std::mutex> lock(thread_mutex_);
-    if (job_thread_.joinable()) {
-        job_thread_.join();
-    }
-    job_thread_ = std::thread(
-        &ApiClient::ExecuteJobPostWorker,
-        this,
-        "/api/tracker/jobs/complete",
-        body.dump(),
-        "complete");
+    std::string payload = body.dump();
+    EnqueueTask([this, payload = std::move(payload)]() mutable {
+        ExecuteJobPostWorker("/api/tracker/jobs/complete", std::move(payload), "complete");
+    });
 }
 
 void ApiClient::PostJobCancelAsync(const JobCancelRequest& req) {
@@ -388,16 +555,10 @@ void ApiClient::PostJobCancelAsync(const JobCancelRequest& req) {
         {"gameId", req.game_id}
     };
 
-    std::lock_guard<std::mutex> lock(thread_mutex_);
-    if (job_thread_.joinable()) {
-        job_thread_.join();
-    }
-    job_thread_ = std::thread(
-        &ApiClient::ExecuteJobPostWorker,
-        this,
-        "/api/tracker/jobs/cancel",
-        body.dump(),
-        "cancel");
+    std::string payload = body.dump();
+    EnqueueTask([this, payload = std::move(payload)]() mutable {
+        ExecuteJobPostWorker("/api/tracker/jobs/cancel", std::move(payload), "cancel");
+    });
 }
 
 void ApiClient::PostJobCheckpointAsync(const JobCheckpointRequest& req) {
@@ -412,6 +573,26 @@ void ApiClient::PostJobCheckpointAsync(const JobCheckpointRequest& req) {
     nlohmann::json body = {
         {"jobId", req.job_id},
         {"gameId", req.game_id},
+        {"jobCategory", req.job_category},
+        {"currentStage", req.current_stage},
+        {"stops", SerializeCoachStops(req.stops)},
+        {"passengerSatisfaction", req.passenger_satisfaction},
+        {"minPassengerSatisfaction", req.min_passenger_satisfaction},
+        {"averageSpeedKmh", req.average_speed_kmh},
+        {"speedCompliance", {
+            {"sustainedRaceMiles", req.sustained_race_miles},
+            {"sustainedInvalidStats", req.sustained_invalid_stats},
+            {"maxContinuousOverspeedSec", req.max_continuous_overspeed_sec},
+            {"maxContinuousInvalidSec", req.max_continuous_invalid_sec}
+        }},
+        {"comfort", {
+            {"comfortScore", req.comfort_score},
+            {"maxLateralG", req.max_lateral_g},
+            {"maxBrakingG", req.max_braking_g},
+            {"harshBrakingCount", req.harsh_braking_count},
+            {"sharpTurnCount", req.sharp_turn_count},
+            {"hardAccelCount", req.hard_accel_count}
+        }},
         {"drivenDistanceKm", req.driven_distance_km},
         {"fuelUsedLiters", req.fuel_used_liters},
         {"maxSpeedKmh", req.max_speed_kmh},
@@ -447,16 +628,11 @@ void ApiClient::PostJobCheckpointAsync(const JobCheckpointRequest& req) {
         body["newRoutePoints"] = pts_arr;
     }
 
-    std::lock_guard<std::mutex> lock(thread_mutex_);
-    if (checkpoint_thread_.joinable()) {
-        checkpoint_thread_.join();
-    }
     is_checkpointing_.store(true);
-    checkpoint_thread_ = std::thread(
-        &ApiClient::ExecuteJobCheckpointWorker,
-        this,
-        "/api/tracker/jobs/checkpoint",
-        body.dump());
+    std::string payload = body.dump();
+    EnqueueTask([this, payload = std::move(payload)]() mutable {
+        ExecuteJobCheckpointWorker("/api/tracker/jobs/checkpoint", std::move(payload));
+    });
 }
 
 void ApiClient::PostLiveTelemetryAsync(const LiveTelemetryRequest& req) {
@@ -470,7 +646,11 @@ void ApiClient::PostLiveTelemetryAsync(const LiveTelemetryRequest& req) {
 
     nlohmann::json body = {
         {"gameId", req.game_id},
+        {"jobId", req.job_id},
         {"fleetNumber", req.fleet_number},
+        {"jobCategory", req.job_category},
+        {"vehicleType", req.vehicle_type},
+        {"passengerSatisfaction", req.passenger_satisfaction},
         {"x", req.x},
         {"y", req.y},
         {"z", req.z},
@@ -479,19 +659,20 @@ void ApiClient::PostLiveTelemetryAsync(const LiveTelemetryRequest& req) {
         {"gear", req.gear},
         {"drivenDistanceKm", req.driven_distance_km},
         {"isPaused", req.is_paused},
-        {"serverType", req.server_type}
+        {"serverType", req.server_type},
+        {"serverName", req.server_name},
+        {"sourceCity", req.source_city},
+        {"destinationCity", req.destination_city},
+        {"cargoName", req.cargo_name},
+        {"plannedDistanceKm", req.planned_distance_km},
+        {"remainingDistanceKm", req.remaining_distance_km}
     };
 
-    std::lock_guard<std::mutex> lock(thread_mutex_);
-    if (live_telemetry_thread_.joinable()) {
-        live_telemetry_thread_.join();
-    }
     is_posting_live_.store(true);
-    live_telemetry_thread_ = std::thread(
-        &ApiClient::ExecuteLiveTelemetryWorker,
-        this,
-        "/api/tracker/telemetry/live",
-        body.dump());
+    std::string payload = body.dump();
+    EnqueueLiveTask([this, payload = std::move(payload)]() mutable {
+        ExecuteLiveTelemetryWorker("/api/tracker/telemetry/live", std::move(payload));
+    });
 }
 
 void ApiClient::EmergencyFlushCheckpoint() {
@@ -508,7 +689,28 @@ void ApiClient::EmergencyFlushCheckpoint() {
 
         nlohmann::json body = {
             {"jobId", snap.active_job_db_id},
+            {"emergency", true},
             {"gameId", (snap.game_id == "ats" || snap.game_id == "amtrucks") ? "2" : "1"},
+            {"jobCategory", snap.job_category},
+            {"currentStage", snap.coach_current_stage},
+            {"stops", SerializeCoachStops(snap.coach_stops)},
+            {"passengerSatisfaction", snap.coach_satisfaction * 100.0f},
+            {"minPassengerSatisfaction", snap.coach_min_satisfaction * 100.0f},
+            {"averageSpeedKmh", snap.job_average_speed_kmh},
+            {"speedCompliance", {
+                {"sustainedRaceMiles", snap.sustained_race_miles},
+                {"sustainedInvalidStats", snap.sustained_invalid_stats},
+                {"maxContinuousOverspeedSec", snap.max_continuous_overspeed_sec},
+                {"maxContinuousInvalidSec", snap.max_continuous_invalid_sec}
+            }},
+            {"comfort", {
+                {"comfortScore", snap.comfort_score},
+                {"maxLateralG", snap.max_lateral_g},
+                {"maxBrakingG", snap.max_braking_g},
+                {"harshBrakingCount", snap.harsh_braking_count},
+                {"sharpTurnCount", snap.sharp_turn_count},
+                {"hardAccelCount", snap.hard_accel_count}
+            }},
             {"drivenDistanceKm", snap.job_driven_distance_km},
             {"fuelUsedLiters", snap.job_fuel_consumed_liters},
             {"maxSpeedKmh", snap.job_max_speed_kmh},
@@ -591,9 +793,14 @@ void ApiClient::EmergencyFlushCheckpoint() {
             return;
         }
 
-        std::wstring headers = L"Content-Type: application/json\r\n";
-        headers += L"Authorization: Bearer " + Utf8ToWide(cfg.driver_token) + L"\r\n";
-        headers += L"X-Plugin-Version: 1.0.3-beta\r\n";
+        const std::wstring headers = security::BuildSignedHeadersW(
+            "POST",
+            "/api/tracker/jobs/checkpoint",
+            json_body,
+            cfg.driver_token,
+            NISMARA_VERSION,
+            {},
+            ResolveActiveGameLabel(snap.game_id));
 
         WinHttpSendRequest(
             h_request,
@@ -636,16 +843,10 @@ void ApiClient::PayPenaltyPointsAsync(int32_t points_to_pay) {
         {"pointsToPay", points_to_pay}
     };
 
-    std::lock_guard<std::mutex> lock(thread_mutex_);
-    if (points_thread_.joinable()) {
-        points_thread_.join();
-    }
-    points_thread_ = std::thread(
-        &ApiClient::ExecutePointsWorker,
-        this,
-        "/api/tracker/points/pay",
-        body.dump(),
-        "pay");
+    std::string payload = body.dump();
+    EnqueueTask([this, payload = std::move(payload)]() mutable {
+        ExecutePointsWorker("/api/tracker/points/pay", std::move(payload), "pay");
+    });
 }
 
 void ApiClient::UsePenaltyTicketAsync(int32_t tickets_to_use) {
@@ -672,16 +873,10 @@ void ApiClient::UsePenaltyTicketAsync(int32_t tickets_to_use) {
         {"amountToUse", tickets_to_use}
     };
 
-    std::lock_guard<std::mutex> lock(thread_mutex_);
-    if (points_thread_.joinable()) {
-        points_thread_.join();
-    }
-    points_thread_ = std::thread(
-        &ApiClient::ExecutePointsWorker,
-        this,
-        "/api/tracker/points/use-ticket",
-        body.dump(),
-        "use_ticket");
+    std::string payload = body.dump();
+    EnqueueTask([this, payload = std::move(payload)]() mutable {
+        ExecutePointsWorker("/api/tracker/points/use-ticket", std::move(payload), "use_ticket");
+    });
 }
 
 void ApiClient::ExecutePointsWorker(
@@ -752,9 +947,14 @@ void ApiClient::ExecutePointsWorker(
         return;
     }
 
-    std::wstring headers = L"Content-Type: application/json\r\n";
-    headers += L"Authorization: Bearer " + Utf8ToWide(cfg.driver_token) + L"\r\n";
-    headers += L"X-Plugin-Version: 1.0.3-beta\r\n";
+    const std::wstring headers = security::BuildSignedHeadersW(
+        "POST",
+        endpoint,
+        json_body,
+        cfg.driver_token,
+        NISMARA_VERSION,
+        {},
+        ResolveActiveGameLabel());
 
     BOOL sent = WinHttpSendRequest(
         h_request,
@@ -902,9 +1102,14 @@ void ApiClient::ExecuteJobPostWorker(
         return;
     }
 
-    std::wstring headers = L"Content-Type: application/json\r\n";
-    headers += L"Authorization: Bearer " + Utf8ToWide(cfg.driver_token) + L"\r\n";
-    headers += L"X-Plugin-Version: 1.0.3-beta\r\n";
+    const std::wstring headers = security::BuildSignedHeadersW(
+        "POST",
+        endpoint,
+        json_body,
+        cfg.driver_token,
+        NISMARA_VERSION,
+        {},
+        ResolveActiveGameLabel());
 
     BOOL send_ok = WinHttpSendRequest(
         h_request,
@@ -993,6 +1198,47 @@ void ApiClient::ExecuteJobPostWorker(
                 s.job_accum_vehicle_damage = static_cast<float>(SafeJsonDouble(cp, "accumVehicleDamage", 0.0));
                 s.job_accum_trailer_damage = static_cast<float>(SafeJsonDouble(cp, "accumTrailerDamage", 0.0));
                 s.job_accum_cargo_damage = static_cast<float>(SafeJsonDouble(cp, "accumCargoDamage", 0.0));
+
+                const std::string cp_cat = SafeJsonString(cp, "jobCategory", SafeJsonString(data, "jobCategory", ""));
+                if (!cp_cat.empty()) {
+                    s.job_category = cp_cat;
+                }
+                if (cp.contains("stops") && cp["stops"].is_array() && !cp["stops"].empty()) {
+                    s.coach_stops = DeserializeCoachStops(cp["stops"]);
+                } else if (data.contains("stops") && data["stops"].is_array() && !data["stops"].empty()) {
+                    s.coach_stops = DeserializeCoachStops(data["stops"]);
+                }
+                if (cp.contains("currentStage")) {
+                    s.coach_current_stage = static_cast<uint32_t>(std::max(0, SafeJsonInt32(cp, "currentStage", 0)));
+                }
+                if (cp.contains("passengerSatisfaction")) {
+                    const float sat_pct = static_cast<float>(SafeJsonDouble(cp, "passengerSatisfaction", 100.0));
+                    s.coach_satisfaction = std::clamp(sat_pct / 100.0f, 0.0f, 1.0f);
+                }
+                if (cp.contains("minPassengerSatisfaction")) {
+                    const float min_sat_pct = static_cast<float>(SafeJsonDouble(cp, "minPassengerSatisfaction", 100.0));
+                    s.coach_min_satisfaction = std::clamp(min_sat_pct / 100.0f, 0.0f, 1.0f);
+                }
+                if (cp.contains("averageSpeedKmh")) {
+                    s.job_average_speed_kmh = static_cast<float>(SafeJsonDouble(cp, "averageSpeedKmh", 0.0));
+                }
+                if (cp.contains("speedCompliance") && cp["speedCompliance"].is_object()) {
+                    const auto& sc = cp["speedCompliance"];
+                    s.sustained_race_miles = SafeJsonBool(sc, "sustainedRaceMiles", false);
+                    s.sustained_invalid_stats = SafeJsonBool(sc, "sustainedInvalidStats", false);
+                    s.max_continuous_overspeed_sec = static_cast<float>(SafeJsonDouble(sc, "maxContinuousOverspeedSec", 0.0));
+                    s.max_continuous_invalid_sec = static_cast<float>(SafeJsonDouble(sc, "maxContinuousInvalidSec", 0.0));
+                }
+                if (cp.contains("comfort") && cp["comfort"].is_object()) {
+                    const auto& cf = cp["comfort"];
+                    s.comfort_score = static_cast<float>(SafeJsonDouble(cf, "comfortScore", 100.0));
+                    s.max_lateral_g = static_cast<float>(SafeJsonDouble(cf, "maxLateralG", 0.0));
+                    s.max_braking_g = static_cast<float>(SafeJsonDouble(cf, "maxBrakingG", 0.0));
+                    s.harsh_braking_count = SafeJsonInt32(cf, "harshBrakingCount", 0);
+                    s.sharp_turn_count = SafeJsonInt32(cf, "sharpTurnCount", 0);
+                    s.hard_accel_count = SafeJsonInt32(cf, "hardAccelCount", 0);
+                }
+
                 if (SafeJsonBool(cp, "hardcoreDisqualified", false)) {
                     s.hardcore_disqualified = true;
                     s.hardcore_disqualify_reason = SafeJsonString(cp, "hardcoreDisqualifyReason", "Disqualified in previous session");
@@ -1062,6 +1308,17 @@ void ApiClient::ExecuteJobPostWorker(
             stars_total = r.value("totalStars", 0);
         }
         const std::string hc_reason = data.value("hardcoreDisqualifyReason", "");
+        const std::string rec_cat = SafeJsonString(data, "jobCategory", "truck");
+        const float rec_sat = static_cast<float>(SafeJsonDouble(data, "passengerSatisfaction", 0.0));
+        const int32_t rec_pax = SafeJsonInt32(data, "totalPassengers", 0);
+        float rec_punctuality = 100.0f;
+        if (data.contains("punctuality") && data["punctuality"].is_object()) {
+            rec_punctuality = static_cast<float>(SafeJsonDouble(data["punctuality"], "punctualityRate", 100.0));
+        }
+        float rec_comfort = 100.0f;
+        if (data.contains("comfort") && data["comfort"].is_object()) {
+            rec_comfort = static_cast<float>(SafeJsonDouble(data["comfort"], "comfortScore", 100.0));
+        }
 
         TelemetryState::Instance().Write([&](TelemetrySnapshot& s) {
             s.active_job_db_id.clear();
@@ -1088,6 +1345,11 @@ void ApiClient::ExecuteJobPostWorker(
             s.last_receipt_stars_fines = stars_fines;
             s.last_receipt_stars_total = stars_total;
             s.last_receipt_disqualify_reason = hc_reason;
+            s.last_receipt_job_category = rec_cat;
+            s.last_receipt_passenger_satisfaction = rec_sat;
+            s.last_receipt_punctuality_rate = rec_punctuality;
+            s.last_receipt_comfort_score = rec_comfort;
+            s.last_receipt_total_passengers = rec_pax;
         });
 
         // Refresh driver wallet NC, XP, garage fuel, and fleet wear
@@ -1164,9 +1426,14 @@ void ApiClient::ExecuteJobCheckpointWorker(std::string endpoint, std::string jso
             return;
         }
 
-        std::wstring headers = L"Content-Type: application/json\r\n";
-        headers += L"Authorization: Bearer " + Utf8ToWide(cfg.driver_token) + L"\r\n";
-        headers += L"X-Plugin-Version: 1.0.3-beta\r\n";
+        const std::wstring headers = security::BuildSignedHeadersW(
+            "POST",
+            endpoint,
+            json_body,
+            cfg.driver_token,
+            NISMARA_VERSION,
+            {},
+            ResolveActiveGameLabel());
 
         BOOL send_ok = WinHttpSendRequest(
             h_request,
@@ -1261,9 +1528,14 @@ void ApiClient::ExecuteLiveTelemetryWorker(std::string endpoint, std::string jso
             return;
         }
 
-        std::wstring headers = L"Content-Type: application/json\r\n";
-        headers += L"Authorization: Bearer " + Utf8ToWide(cfg.driver_token) + L"\r\n";
-        headers += L"X-Plugin-Version: 1.0.3-beta\r\n";
+        const std::wstring headers = security::BuildSignedHeadersW(
+            "POST",
+            endpoint,
+            json_body,
+            cfg.driver_token,
+            NISMARA_VERSION,
+            {},
+            ResolveActiveGameLabel());
 
         WinHttpSendRequest(
             h_request,
@@ -1294,7 +1566,7 @@ void ApiClient::ExecuteSyncWorker(
 
     try {
         const std::string full_url = base_url + "/api/tracker/me";
-        LogDebugToFile("ExecuteSyncWorker connecting to: " + full_url);
+        LogDebugToFile("ExecuteSyncWorker connecting to Nismara Cloud (/api/tracker/me)");
         const std::wstring wide_url = Utf8ToWide(full_url);
 
     URL_COMPONENTS url_comp = {};
@@ -1308,9 +1580,9 @@ void ApiClient::ExecuteSyncWorker(
     url_comp.dwUrlPathLength = static_cast<DWORD>(std::size(url_path));
 
     if (!WinHttpCrackUrl(wide_url.c_str(), static_cast<DWORD>(wide_url.size()), 0, &url_comp)) {
-        TelemetryState::Instance().WriteDriverAccount([&full_url](DriverAccountProfile& acc) {
+        TelemetryState::Instance().WriteDriverAccount([](DriverAccountProfile& acc) {
             acc.status = AccountSyncStatus::NetworkError;
-            acc.status_message = "Invalid API URL format: " + full_url;
+            acc.status_message = "Invalid Nismara Cloud API endpoint configuration.";
         });
         return;
     }
@@ -1335,9 +1607,9 @@ void ApiClient::ExecuteSyncWorker(
     HINTERNET h_connect = WinHttpConnect(h_session, host_name, url_comp.nPort, 0);
     if (!h_connect) {
         WinHttpCloseHandle(h_session);
-        TelemetryState::Instance().WriteDriverAccount([&base_url](DriverAccountProfile& acc) {
+        TelemetryState::Instance().WriteDriverAccount([](DriverAccountProfile& acc) {
             acc.status = AccountSyncStatus::NetworkError;
-            acc.status_message = "Failed to connect to host: " + base_url;
+            acc.status_message = "Failed to connect to Nismara Cloud server.";
         });
         return;
     }
@@ -1365,20 +1637,26 @@ void ApiClient::ExecuteSyncWorker(
     nlohmann::json req_json = {
         {"token", token},
         {"gameId", game_id},
-        {"pluginVersion", "1.0.3-beta"},
+        {"pluginVersion", NISMARA_VERSION},
         {"steamId", steam_id}
     };
     const std::string body_str = req_json.dump();
 
-    std::wstring headers = L"Content-Type: application/json\r\n";
-    headers += L"Authorization: Bearer " + Utf8ToWide(token) + L"\r\n";
-    headers += L"X-Plugin-Version: 1.0.3-beta\r\n";
+    std::vector<std::pair<std::string, std::string>> extra_headers;
     if (!game_id.empty()) {
-        headers += L"X-Game-Id: " + Utf8ToWide(game_id) + L"\r\n";
+        extra_headers.emplace_back("X-Game-Id", game_id);
     }
     if (!steam_id.empty()) {
-        headers += L"X-Steam-Id: " + Utf8ToWide(steam_id) + L"\r\n";
+        extra_headers.emplace_back("X-Steam-Id", steam_id);
     }
+    const std::wstring headers = security::BuildSignedHeadersW(
+        "POST",
+        "/api/tracker/me",
+        body_str,
+        token,
+        NISMARA_VERSION,
+        extra_headers,
+        ResolveActiveGameLabel(game_id));
 
     BOOL send_ok = WinHttpSendRequest(
         h_request,
@@ -1395,10 +1673,10 @@ void ApiClient::ExecuteSyncWorker(
         WinHttpCloseHandle(h_connect);
         WinHttpCloseHandle(h_session);
 
-        TelemetryState::Instance().WriteDriverAccount([&base_url, err](DriverAccountProfile& acc) {
+        TelemetryState::Instance().WriteDriverAccount([err](DriverAccountProfile& acc) {
             acc.status = AccountSyncStatus::NetworkError;
             acc.status_message =
-                "Could not reach " + base_url + " (WinHTTP Error " + std::to_string(err) + ").";
+                "Could not reach Nismara Cloud Server (WinHTTP Error " + std::to_string(err) + ").";
         });
         return;
     }
@@ -1469,12 +1747,16 @@ void ApiClient::ExecuteSyncWorker(
     }
 
     const auto& drv = parsed["driver"];
+    const std::string rpc_client_id = SafeJsonString(parsed, "discordRpcClientId", "");
 
-    TelemetryState::Instance().WriteDriverAccount([&drv](DriverAccountProfile& acc) {
+    TelemetryState::Instance().WriteDriverAccount([&drv, &rpc_client_id](DriverAccountProfile& acc) {
         acc.status = AccountSyncStatus::Authenticated;
         acc.is_version_outdated = false;
         acc.last_sync_timestamp = GetLocalTimeString();
         acc.status_message = "Synced at " + acc.last_sync_timestamp;
+        if (!rpc_client_id.empty()) {
+            acc.discord_rpc_client_id = rpc_client_id;
+        }
 
         acc.user_id = SafeJsonString(drv, "id", "");
         acc.name = SafeJsonString(drv, "name", "Driver");
@@ -1696,6 +1978,8 @@ void ApiClient::ExecuteSyncWorker(
         const std::string oj_src = SafeJsonString(oj, "sourceCity", "");
         const std::string oj_dst = SafeJsonString(oj, "destinationCity", "");
         const std::string oj_cargo = SafeJsonString(oj, "cargoName", "");
+        const std::string oj_cat = SafeJsonString(oj, "jobCategory", "");
+        const int32_t oj_pax = SafeJsonInt32(oj, "totalPassengers", 0);
         if (!oj_id.empty()) {
             TelemetryState::Instance().Write([&](TelemetrySnapshot& s) {
                 s.active_job_db_id = oj_id;
@@ -1703,6 +1987,12 @@ void ApiClient::ExecuteSyncWorker(
                 s.active_job_is_special = oj_special;
                 s.active_job_sync_status = "Resumed Job #" + oj_id;
                 s.job_active = true;
+                if (!oj_cat.empty()) s.job_category = oj_cat;
+                if (oj_pax > 0) s.coach_total_passengers = static_cast<uint32_t>(oj_pax);
+                if (oj.contains("stops") && oj["stops"].is_array() && !oj["stops"].empty() && s.coach_stops.empty()) {
+                    s.coach_stops = DeserializeCoachStops(oj["stops"]);
+                    s.coach_stages_count = (s.coach_stops.size() > 1) ? static_cast<uint32_t>(s.coach_stops.size() - 1) : 0;
+                }
                 if (!oj_src.empty()) s.origin_city = oj_src;
                 if (!oj_dst.empty()) s.destination_city = oj_dst;
                 if (!oj_cargo.empty()) s.cargo_name = oj_cargo;
@@ -1715,6 +2005,37 @@ void ApiClient::ExecuteSyncWorker(
                     s.job_accum_vehicle_damage = static_cast<float>(SafeJsonDouble(cp, "accumVehicleDamage", 0.0));
                     s.job_accum_trailer_damage = static_cast<float>(SafeJsonDouble(cp, "accumTrailerDamage", 0.0));
                     s.job_accum_cargo_damage = static_cast<float>(SafeJsonDouble(cp, "accumCargoDamage", 0.0));
+                    if (cp.contains("stops") && cp["stops"].is_array() && !cp["stops"].empty()) {
+                        s.coach_stops = DeserializeCoachStops(cp["stops"]);
+                    }
+                    if (cp.contains("currentStage")) {
+                        s.coach_current_stage = static_cast<uint32_t>(std::max(0, SafeJsonInt32(cp, "currentStage", 0)));
+                    }
+                    if (cp.contains("passengerSatisfaction")) {
+                        s.coach_satisfaction = std::clamp(static_cast<float>(SafeJsonDouble(cp, "passengerSatisfaction", 100.0)) / 100.0f, 0.0f, 1.0f);
+                    }
+                    if (cp.contains("minPassengerSatisfaction")) {
+                        s.coach_min_satisfaction = std::clamp(static_cast<float>(SafeJsonDouble(cp, "minPassengerSatisfaction", 100.0)) / 100.0f, 0.0f, 1.0f);
+                    }
+                    if (cp.contains("averageSpeedKmh")) {
+                        s.job_average_speed_kmh = static_cast<float>(SafeJsonDouble(cp, "averageSpeedKmh", 0.0));
+                    }
+                    if (cp.contains("speedCompliance") && cp["speedCompliance"].is_object()) {
+                        const auto& sc = cp["speedCompliance"];
+                        s.sustained_race_miles = SafeJsonBool(sc, "sustainedRaceMiles", false);
+                        s.sustained_invalid_stats = SafeJsonBool(sc, "sustainedInvalidStats", false);
+                        s.max_continuous_overspeed_sec = static_cast<float>(SafeJsonDouble(sc, "maxContinuousOverspeedSec", 0.0));
+                        s.max_continuous_invalid_sec = static_cast<float>(SafeJsonDouble(sc, "maxContinuousInvalidSec", 0.0));
+                    }
+                    if (cp.contains("comfort") && cp["comfort"].is_object()) {
+                        const auto& cf = cp["comfort"];
+                        s.comfort_score = static_cast<float>(SafeJsonDouble(cf, "comfortScore", 100.0));
+                        s.max_lateral_g = static_cast<float>(SafeJsonDouble(cf, "maxLateralG", 0.0));
+                        s.max_braking_g = static_cast<float>(SafeJsonDouble(cf, "maxBrakingG", 0.0));
+                        s.harsh_braking_count = SafeJsonInt32(cf, "harshBrakingCount", 0);
+                        s.sharp_turn_count = SafeJsonInt32(cf, "sharpTurnCount", 0);
+                        s.hard_accel_count = SafeJsonInt32(cf, "hardAccelCount", 0);
+                    }
                     if (SafeJsonBool(cp, "hardcoreDisqualified", false)) {
                         s.hardcore_disqualified = true;
                         s.hardcore_disqualify_reason = SafeJsonString(cp, "hardcoreDisqualifyReason", "Disqualified in previous session");
@@ -1738,6 +2059,7 @@ void ApiClient::ExecuteSyncWorker(
 
     // Immediately match the driver's synced fleets against the currently driven in-game vehicle
     TelemetryState::Instance().MatchActiveFleet();
+    DiscordRpc::Instance().NotifyStateChanged();
 
     const auto acc_check = TelemetryState::Instance().GetDriverAccount();
     LogDebugToFile("ExecuteSyncWorker finished: driver='" + acc_check.name +

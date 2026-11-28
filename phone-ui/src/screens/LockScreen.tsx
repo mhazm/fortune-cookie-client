@@ -114,7 +114,7 @@ export const LockScreen: React.FC<Props> = ({ telemetry, onUnlock }) => {
           <span>
             {telemetry.driver_name
               ? `${telemetry.driver_name}  |  Lv.${telemetry.level || 1}`
-              : `${telemetry.os_version || 'Nismara OS v1.0.3-beta'}  |  Tap to Unlock`}
+              : `${telemetry.os_version || 'Nismara OS v1.0.4-beta'}  |  Tap to Unlock`}
           </span>
         </div>
       </div>
@@ -241,13 +241,15 @@ export const LockScreen: React.FC<Props> = ({ telemetry, onUnlock }) => {
           {telemetry.job_active ? (
             <>
               <div style={{ fontSize: 11, fontWeight: 700, color: '#34d399', letterSpacing: '0.04em' }}>
-                ACTIVE JOB CONTRACT
+                {telemetry.job_category === 'coach' ? 'ACTIVE COACH SERVICE' : 'ACTIVE JOB CONTRACT'}
               </div>
               <div style={{ fontSize: 14, fontWeight: 700, color: '#ffffff', lineHeight: 1.2 }}>
                 {telemetry.city_src || 'Origin'} &rarr; {telemetry.city_dst || 'Destination'}
               </div>
               <div style={{ fontSize: 11.5, color: '#b4c3dc' }}>
-                {telemetry.cargo || 'Cargo'}  |  {(telemetry.nav_distance_km || 0).toFixed(1)} km remaining
+                {telemetry.job_category === 'coach'
+                  ? `Halte ${Math.min((telemetry.coach_current_stage || 0) + 1, telemetry.coach_stages_count || 1)}/${telemetry.coach_stages_count || 1}  |  ${Math.round(telemetry.coach_satisfaction ?? 100)}% Satisfaction`
+                  : `${telemetry.cargo || 'Cargo'}  |  ${(telemetry.nav_distance_km || 0).toFixed(1)} km remaining`}
               </div>
             </>
           ) : (

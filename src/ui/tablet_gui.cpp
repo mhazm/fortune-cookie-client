@@ -3,6 +3,7 @@
 #include "ui/web_surface_bridge.hpp"
 #include "hooks/dx11_hook.hpp"
 #include "core/api_client.hpp"
+#include "core/client_security.hpp"
 #include "core/companion_gate.hpp"
 #include "core/config_manager.hpp"
 #include "core/profile_validator.hpp"
@@ -735,8 +736,9 @@ void TabletGui::InitializeStyle() {
 
     if (!config_loaded_) {
         const auto cfg = nismara::core::ConfigManager::Instance().GetConfig();
-        std::snprintf(token_buffer_, sizeof(token_buffer_), "%s", cfg.driver_token.c_str());
-        std::snprintf(api_url_buffer_, sizeof(api_url_buffer_), "%s", cfg.api_base_url.c_str());
+        const std::string masked = nismara::core::security::MaskTokenPreview(cfg.driver_token);
+        std::snprintf(token_buffer_, sizeof(token_buffer_), "%s", masked.c_str());
+        std::snprintf(api_url_buffer_, sizeof(api_url_buffer_), "%s", "Nismara Official Cloud (Secured)");
         lockscreen_wallpaper_spec_ = cfg.lockscreen_wallpaper;
         homescreen_wallpaper_spec_ = cfg.homescreen_wallpaper;
         frame_color_idx_ = std::clamp(cfg.phone_frame_color, 0, 4);
@@ -772,8 +774,9 @@ void TabletGui::Render() {
 
     if (!config_loaded_) {
         const auto cfg = nismara::core::ConfigManager::Instance().GetConfig();
-        std::snprintf(token_buffer_, sizeof(token_buffer_), "%s", cfg.driver_token.c_str());
-        std::snprintf(api_url_buffer_, sizeof(api_url_buffer_), "%s", cfg.api_base_url.c_str());
+        const std::string masked = nismara::core::security::MaskTokenPreview(cfg.driver_token);
+        std::snprintf(token_buffer_, sizeof(token_buffer_), "%s", masked.c_str());
+        std::snprintf(api_url_buffer_, sizeof(api_url_buffer_), "%s", "Nismara Official Cloud (Secured)");
         lockscreen_wallpaper_spec_ = cfg.lockscreen_wallpaper;
         homescreen_wallpaper_spec_ = cfg.homescreen_wallpaper;
         frame_color_idx_ = std::clamp(cfg.phone_frame_color, 0, 4);
@@ -3590,14 +3593,16 @@ void TabletGui::RenderAppSettings(
             ImGui::BeginDisabled();
         }
         if (ImGui::Button(is_syncing ? "Menyinkronkan..." : "Simpan & Sinkronkan Akun", ImVec2(-1.0f, 32.0f))) {
-            nismara::core::ConfigManager::Instance().SetApiBaseUrl(nismara::core::DEFAULT_PRODUCTION_API_URL);
-            nismara::core::ConfigManager::Instance().SetDriverToken(token_buffer_);
+            const std::string entered = token_buffer_;
+            if (!entered.empty() && entered.find("••••") == std::string::npos) {
+                nismara::core::ConfigManager::Instance().SetDriverToken(entered);
+            }
             if (nismara::core::ConfigManager::Instance().Save()) {
                 save_status_success_ = true;
-                save_status_message_ = "Token driver berhasil disimpan.";
+                save_status_message_ = "Sesi driver terenkripsi DPAPI berhasil disimpan.";
             } else {
                 save_status_success_ = false;
-                save_status_message_ = "Gagal menulis nismara_config.dat.";
+                save_status_message_ = "Gagal menyimpan sesi terenkripsi.";
             }
             nismara::core::ApiClient::Instance().SyncAccountAsync();
         }
@@ -3623,8 +3628,8 @@ void TabletGui::RenderAppSettings(
         ImGui::PopFont();
         ImGui::Separator();
         ImGui::Spacing();
-        ImGui::TextDisabled("Versi Plugin: v1.0.3-beta (x64 Release)");
-        ImGui::TextDisabled("Engine: SCS Telemetry SDK v1.01");
+        ImGui::TextDisabled("Versi Plugin: v1.0.4-beta (x64 Release)");
+        ImGui::TextDisabled("Engine: SCS Telemetry SDK v1.17");
         ImGui::TextDisabled("Graphics: DirectX 11 Hook (MinHook)");
     }
     ImGui::EndChild();

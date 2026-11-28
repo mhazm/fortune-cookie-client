@@ -1,7 +1,10 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -16,6 +19,10 @@ struct JobStartRequest {
     std::string game_id{"1"};          // "1" = ETS2, "2" = ATS
     std::string game_mode{"sp"};       // "sp", "truckersmp", "haulmp"
     std::string market_type{"Freight Market"};
+    std::string job_category{"truck"}; // "truck", "car", "coach"
+    std::string coach_route_fingerprint{};
+    uint32_t total_passengers{0};
+    std::vector<CoachStopInfo> stops{};
     std::string source_city{};
     std::string destination_city{};
     std::string source_company{};
@@ -47,6 +54,24 @@ struct JobCompleteRequest {
     std::string job_id{};
     std::string game_id{"1"};
     std::string game_mode{"sp"};
+    std::string job_category{"truck"};
+    uint32_t total_passengers{0};
+    std::vector<CoachStopInfo> stops{};
+    float passenger_satisfaction{100.0f};
+    float min_passenger_satisfaction{100.0f};
+    float average_speed_kmh{0.0f};
+    bool sustained_race_miles{false};
+    bool sustained_invalid_stats{false};
+    float max_continuous_overspeed_sec{0.0f};
+    float max_continuous_invalid_sec{0.0f};
+    float speed_grace_window_sec{20.0f};
+    float invalid_grace_window_sec{10.0f};
+    float comfort_score{100.0f};
+    float max_lateral_g{0.0f};
+    float max_braking_g{0.0f};
+    int32_t harsh_braking_count{0};
+    int32_t sharp_turn_count{0};
+    int32_t hard_accel_count{0};
     uint32_t distance_km{0};
     int64_t duration_seconds{0};
     float fuel_used_liters{0.0f};
@@ -86,6 +111,22 @@ struct JobCompleteRequest {
 struct JobCheckpointRequest {
     std::string job_id{};
     std::string game_id{"1"};
+    std::string job_category{"truck"};
+    uint32_t current_stage{0};
+    std::vector<CoachStopInfo> stops{};
+    float passenger_satisfaction{100.0f};
+    float min_passenger_satisfaction{100.0f};
+    float average_speed_kmh{0.0f};
+    bool sustained_race_miles{false};
+    bool sustained_invalid_stats{false};
+    float max_continuous_overspeed_sec{0.0f};
+    float max_continuous_invalid_sec{0.0f};
+    float comfort_score{100.0f};
+    float max_lateral_g{0.0f};
+    float max_braking_g{0.0f};
+    int32_t harsh_braking_count{0};
+    int32_t sharp_turn_count{0};
+    int32_t hard_accel_count{0};
     double driven_distance_km{0.0};
     double fuel_used_liters{0.0};
     float max_speed_kmh{0.0f};
@@ -104,7 +145,11 @@ struct JobCheckpointRequest {
 
 struct LiveTelemetryRequest {
     std::string game_id{"1"};
+    std::string job_id{};
     std::string fleet_number{};
+    std::string job_category{"truck"};
+    std::string vehicle_type{"truck"};
+    float passenger_satisfaction{100.0f};
     double x{0.0};
     double y{0.0};
     double z{0.0};
@@ -114,6 +159,12 @@ struct LiveTelemetryRequest {
     double driven_distance_km{0.0};
     bool is_paused{false};
     std::string server_type{"Singleplayer"};
+    std::string server_name{};
+    std::string source_city{};
+    std::string destination_city{};
+    std::string cargo_name{};
+    uint32_t planned_distance_km{0};
+    uint32_t remaining_distance_km{0};
 };
 
 struct JobCancelRequest {
@@ -225,13 +276,21 @@ private:
     void ExecuteWallpaperDownloadWorker(std::string url, bool apply_lockscreen, bool apply_homescreen);
     void SetWallpaperStatus(const std::string& msg);
 
-    std::mutex thread_mutex_;
-    std::thread worker_thread_{};
-    std::thread job_thread_{};
-    std::thread checkpoint_thread_{};
-    std::thread live_telemetry_thread_{};
-    std::thread points_thread_{};
-    std::thread wallpaper_thread_{};
+    void EnqueueTask(std::function<void()> fn);
+    void EnqueueLiveTask(std::function<void()> fn);
+    void TaskWorkerLoop();
+    void LiveWorkerLoop();
+
+    std::mutex queue_mutex_;
+    std::condition_variable queue_cv_;
+    std::deque<std::function<void()>> task_queue_{};
+    std::thread task_worker_{};
+
+    std::mutex live_mutex_;
+    std::condition_variable live_cv_;
+    std::function<void()> pending_live_task_{};
+    std::thread live_worker_{};
+
     mutable std::mutex status_mutex_;
     std::string wallpaper_status_{};
     std::atomic<bool> is_syncing_{false};

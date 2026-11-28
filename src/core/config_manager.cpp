@@ -1,4 +1,5 @@
 #include "core/config_manager.hpp"
+#include "core/client_security.hpp"
 
 #include <windows.h>
 #include <shellapi.h>
@@ -22,14 +23,8 @@ std::string Trim(const std::string& str) {
 }
 
 std::string NormalizeBaseUrl(const std::string& url) {
-    std::string cleaned = Trim(url);
-    while (!cleaned.empty() && cleaned.back() == '/') {
-        cleaned.pop_back();
-    }
-    if (cleaned.empty()) {
-        return DEFAULT_PRODUCTION_API_URL;
-    }
-    return cleaned;
+    (void)url;
+    return security::GetCompiledApiBaseUrl();
 }
 
 std::wstring DetectGameFolderName() {
@@ -126,33 +121,70 @@ void ConfigManager::ResolvePluginDirectory() {
 
     std::error_code ec;
     std::filesystem::create_directories(user_data_dir, ec);
-
     game_user_dir_ = user_data_dir;
-    config_path_ = game_user_dir_ / L"nismara_config.dat";
-    wallpapers_dir_ = game_user_dir_ / L"wallpapers";
-    heartbeat_path_ = game_user_dir_ / L"nismara_companion_alive.lock";
+
+    // 3. Resolve centralized Nismara Companion install storage:
+    //    %LOCALAPPDATA%/Nismara Companion/data and /logs
+    std::filesystem::path companion_root{};
+    wchar_t local_app_data[MAX_PATH] = {0};
+    if (GetEnvironmentVariableW(L"LOCALAPPDATA", local_app_data, MAX_PATH) > 0 && local_app_data[0] != L'\0') {
+        companion_root = std::filesystem::path(local_app_data) / L"Nismara Companion";
+    } else {
+        companion_root = game_user_dir_;
+    }
+
+    companion_data_dir_ = companion_root / L"data";
+    companion_logs_dir_ = companion_root / L"logs";
+    std::filesystem::create_directories(companion_data_dir_, ec);
+    std::filesystem::create_directories(companion_logs_dir_, ec);
+
+    config_path_ = companion_data_dir_ / L"config.dat";
+    session_path_ = companion_data_dir_ / L"session.dat";
+    wallpapers_dir_ = companion_data_dir_ / L"wallpapers";
+    heartbeat_path_ = companion_data_dir_ / L"companion_alive.lock";
+    config_.api_base_url = security::GetCompiledApiBaseUrl();
 
     std::filesystem::create_directories(wallpapers_dir_, ec);
 
-    // 3. Auto-migrate legacy plugins/nismara_config.dat & plugins/wallpapers/ into Documents\<Game>\
-    //    so the plugins/ folder remains 100% clean (containing ONLY NismaraTracker.dll).
-    if (!dll_dir.empty() && dll_dir != game_user_dir_) {
-        const auto legacy_cfg = dll_dir / L"nismara_config.dat";
-        if (std::filesystem::exists(legacy_cfg, ec)) {
-            if (!std::filesystem::exists(config_path_, ec)) {
-                std::filesystem::copy_file(
-                    legacy_cfg,
-                    config_path_,
-                    std::filesystem::copy_options::overwrite_existing,
-                    ec);
+    // 4. Auto-migrate legacy files from Documents/<Game> and plugins into centralized data/
+    //    so Documents/<Game> and plugins stay 100% clean.
+    auto migrate_from_dir = [&](const std::filesystem::path& src_dir) {
+        if (src_dir.empty() || src_dir == companion_data_dir_) return;
+
+        const auto old_sess = src_dir / L"nismara_session.dat";
+        if (std::filesystem::exists(old_sess, ec)) {
+            if (!std::filesystem::exists(session_path_, ec)) {
+                std::filesystem::copy_file(old_sess, session_path_, std::filesystem::copy_options::overwrite_existing, ec);
             }
-            std::filesystem::remove(legacy_cfg, ec);
+            std::filesystem::remove(old_sess, ec);
         }
 
-        const auto legacy_wallpapers = dll_dir / L"wallpapers";
-        if (std::filesystem::exists(legacy_wallpapers, ec) &&
-            std::filesystem::is_directory(legacy_wallpapers, ec)) {
-            for (const auto& entry : std::filesystem::directory_iterator(legacy_wallpapers, ec)) {
+        const auto old_cfg = src_dir / L"nismara_config.dat";
+        if (std::filesystem::exists(old_cfg, ec)) {
+            if (!std::filesystem::exists(config_path_, ec)) {
+                std::filesystem::copy_file(old_cfg, config_path_, std::filesystem::copy_options::overwrite_existing, ec);
+            }
+            std::filesystem::remove(old_cfg, ec);
+        }
+
+        const auto old_hb = src_dir / L"nismara_companion_alive.lock";
+        if (std::filesystem::exists(old_hb, ec)) {
+            std::filesystem::remove(old_hb, ec);
+        }
+
+        const auto old_debug = src_dir / L"nismara_debug.log";
+        if (std::filesystem::exists(old_debug, ec)) {
+            std::filesystem::remove(old_debug, ec);
+        }
+
+        const auto old_tracker_debug = src_dir / L"nismara_tracker_debug.log";
+        if (std::filesystem::exists(old_tracker_debug, ec)) {
+            std::filesystem::remove(old_tracker_debug, ec);
+        }
+
+        const auto old_walls = src_dir / L"wallpapers";
+        if (std::filesystem::exists(old_walls, ec) && std::filesystem::is_directory(old_walls, ec)) {
+            for (const auto& entry : std::filesystem::directory_iterator(old_walls, ec)) {
                 if (entry.is_regular_file(ec)) {
                     const auto dest_file = wallpapers_dir_ / entry.path().filename();
                     if (!std::filesystem::exists(dest_file, ec)) {
@@ -160,76 +192,137 @@ void ConfigManager::ResolvePluginDirectory() {
                     }
                 }
             }
-            std::filesystem::remove_all(legacy_wallpapers, ec);
+            std::filesystem::remove_all(old_walls, ec);
         }
-    }
+    };
+
+    migrate_from_dir(game_user_dir_);
+    migrate_from_dir(dll_dir);
 }
 
 bool ConfigManager::Load() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (config_path_.empty()) {
-        ResolvePluginDirectory();
+    bool should_rewrite_clean = false;
+    std::string legacy_token;
+
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (config_path_.empty()) {
+            ResolvePluginDirectory();
+        }
+        config_.api_base_url = security::GetCompiledApiBaseUrl();
+
+        std::ifstream file(config_path_, std::ios::in);
+        if (file.is_open()) {
+            std::string line;
+            while (std::getline(file, line)) {
+                line = Trim(line);
+                if (line.empty() || line[0] == '#' || line[0] == ';') {
+                    continue;
+                }
+
+                const auto sep = line.find('=');
+                if (sep == std::string::npos) {
+                    continue;
+                }
+
+                const std::string key = Trim(line.substr(0, sep));
+                const std::string value = Trim(line.substr(sep + 1));
+
+                if (key == "driver_token") {
+                    // Legacy plaintext token: capture for DPAPI migration & scrub from .dat
+                    if (!value.empty()) {
+                        legacy_token = value;
+                    }
+                    should_rewrite_clean = true;
+                } else if (key == "api_base_url") {
+                    // Endpoint URL is compile-time locked; scrub legacy plaintext URL from .dat
+                    should_rewrite_clean = true;
+                } else if (key == "steam_id") {
+                    config_.steam_id = value;
+                } else if (key == "toggle_hotkey_vk") {
+                    try {
+                        config_.toggle_hotkey_vk = std::stoi(value);
+                    } catch (...) {
+                        config_.toggle_hotkey_vk = VK_F11;
+                    }
+                } else if (key == "overlay_start_visible") {
+                    config_.overlay_start_visible = (value == "1" || value == "true");
+                } else if (key == "lockscreen_wallpaper" && !value.empty()) {
+                    config_.lockscreen_wallpaper = value;
+                } else if (key == "homescreen_wallpaper" && !value.empty()) {
+                    config_.homescreen_wallpaper = value;
+                } else if (key == "phone_frame_color") {
+                    try {
+                        config_.phone_frame_color = std::clamp(std::stoi(value), 0, 4);
+                    } catch (...) {
+                        config_.phone_frame_color = 0;
+                    }
+                } else if (key == "auto_lock_on_close") {
+                    config_.auto_lock_on_close = (value == "1" || value == "true");
+                } else if (key == "phone_pos_x") {
+                    try {
+                        config_.phone_pos_x = std::stof(value);
+                    } catch (...) {
+                        config_.phone_pos_x = -1.0f;
+                    }
+                } else if (key == "phone_pos_y") {
+                    try {
+                        config_.phone_pos_y = std::stof(value);
+                    } catch (...) {
+                        config_.phone_pos_y = -1.0f;
+                    }
+                } else if (key == "discord_rpc_enabled") {
+                    config_.discord_rpc_enabled = !(value == "0" || value == "false" || value == "off");
+                } else if (key == "ets2_home_dir") {
+                    config_.ets2_home_dir = value;
+                } else if (key == "ats_home_dir") {
+                    config_.ats_home_dir = value;
+                }
+            }
+        }
+
+        // Apply custom Game Home Directory override from Companion Settings if configured & exists
+        const std::wstring current_game_folder = DetectGameFolderName();
+        const bool is_ats = (current_game_folder == L"American Truck Simulator");
+        const std::string& custom_home_utf8 = is_ats ? config_.ats_home_dir : config_.ets2_home_dir;
+        if (!custom_home_utf8.empty()) {
+            const int wlen = MultiByteToWideChar(CP_UTF8, 0, custom_home_utf8.c_str(), -1, nullptr, 0);
+            if (wlen > 1) {
+                std::wstring wpath(static_cast<size_t>(wlen - 1), L'\0');
+                MultiByteToWideChar(CP_UTF8, 0, custom_home_utf8.c_str(), -1, wpath.data(), wlen);
+                std::filesystem::path custom_path(wpath);
+                std::error_code home_ec;
+                if (std::filesystem::exists(custom_path, home_ec) &&
+                    std::filesystem::is_directory(custom_path, home_ec)) {
+                    game_user_dir_ = custom_path;
+                }
+            }
+        }
+
+        // Load DPAPI-encrypted token from nismara_session.dat
+        bool loaded_session = false;
+        if (!session_path_.empty()) {
+            std::ifstream sess_file(session_path_, std::ios::in);
+            if (sess_file.is_open()) {
+                std::string sess_line;
+                std::getline(sess_file, sess_line);
+                sess_line = Trim(sess_line);
+                std::string decrypted;
+                if (!sess_line.empty() && security::UnprotectTokenDPAPI(sess_line, decrypted)) {
+                    config_.driver_token = Trim(decrypted);
+                    loaded_session = true;
+                }
+            }
+        }
+
+        if (!loaded_session && !legacy_token.empty()) {
+            config_.driver_token = Trim(legacy_token);
+            should_rewrite_clean = true;
+        }
     }
 
-    std::ifstream file(config_path_, std::ios::in);
-    if (!file.is_open()) {
-        return false;
-    }
-
-    std::string line;
-    while (std::getline(file, line)) {
-        line = Trim(line);
-        if (line.empty() || line[0] == '#' || line[0] == ';') {
-            continue;
-        }
-
-        const auto sep = line.find('=');
-        if (sep == std::string::npos) {
-            continue;
-        }
-
-        const std::string key = Trim(line.substr(0, sep));
-        const std::string value = Trim(line.substr(sep + 1));
-
-        if (key == "driver_token") {
-            config_.driver_token = value;
-        } else if (key == "api_base_url") {
-            config_.api_base_url = NormalizeBaseUrl(value);
-        } else if (key == "steam_id") {
-            config_.steam_id = value;
-        } else if (key == "toggle_hotkey_vk") {
-            try {
-                config_.toggle_hotkey_vk = std::stoi(value);
-            } catch (...) {
-                config_.toggle_hotkey_vk = VK_F11;
-            }
-        } else if (key == "overlay_start_visible") {
-            config_.overlay_start_visible = (value == "1" || value == "true");
-        } else if (key == "lockscreen_wallpaper" && !value.empty()) {
-            config_.lockscreen_wallpaper = value;
-        } else if (key == "homescreen_wallpaper" && !value.empty()) {
-            config_.homescreen_wallpaper = value;
-        } else if (key == "phone_frame_color") {
-            try {
-                config_.phone_frame_color = std::clamp(std::stoi(value), 0, 4);
-            } catch (...) {
-                config_.phone_frame_color = 0;
-            }
-        } else if (key == "auto_lock_on_close") {
-            config_.auto_lock_on_close = (value == "1" || value == "true");
-        } else if (key == "phone_pos_x") {
-            try {
-                config_.phone_pos_x = std::stof(value);
-            } catch (...) {
-                config_.phone_pos_x = -1.0f;
-            }
-        } else if (key == "phone_pos_y") {
-            try {
-                config_.phone_pos_y = std::stof(value);
-            } catch (...) {
-                config_.phone_pos_y = -1.0f;
-            }
-        }
+    if (should_rewrite_clean) {
+        Save();
     }
 
     return true;
@@ -241,14 +334,30 @@ bool ConfigManager::Save() const {
         return false;
     }
 
+    // Seal driver_token separately using Windows DPAPI into nismara_session.dat
+    if (!session_path_.empty()) {
+        std::error_code ec;
+        if (config_.driver_token.empty()) {
+            std::filesystem::remove(session_path_, ec);
+        } else {
+            std::string sealed;
+            if (security::ProtectTokenDPAPI(config_.driver_token, sealed) && !sealed.empty()) {
+                std::ofstream sess_file(session_path_, std::ios::out | std::ios::trunc);
+                if (sess_file.is_open()) {
+                    sess_file << sealed << "\n";
+                    sess_file.flush();
+                }
+            }
+        }
+    }
+
     std::ofstream file(config_path_, std::ios::out | std::ios::trunc);
     if (!file.is_open()) {
         return false;
     }
 
+    // Persist ONLY non-sensitive UI preferences in nismara_config.dat (no token, no server URL/IP)
     file << "# Nismara Companion Configuration\n";
-    file << "driver_token=" << config_.driver_token << "\n";
-    file << "api_base_url=" << config_.api_base_url << "\n";
     file << "steam_id=" << config_.steam_id << "\n";
     file << "toggle_hotkey_vk=" << config_.toggle_hotkey_vk << "\n";
     file << "overlay_start_visible=" << (config_.overlay_start_visible ? 1 : 0) << "\n";
@@ -258,6 +367,9 @@ bool ConfigManager::Save() const {
     file << "auto_lock_on_close=" << (config_.auto_lock_on_close ? 1 : 0) << "\n";
     file << "phone_pos_x=" << config_.phone_pos_x << "\n";
     file << "phone_pos_y=" << config_.phone_pos_y << "\n";
+    file << "discord_rpc_enabled=" << (config_.discord_rpc_enabled ? 1 : 0) << "\n";
+    file << "ets2_home_dir=" << config_.ets2_home_dir << "\n";
+    file << "ats_home_dir=" << config_.ats_home_dir << "\n";
     file.flush();
 
     return file.good();
@@ -327,6 +439,16 @@ std::filesystem::path ConfigManager::GetGameUserDataDirectory() const {
 std::filesystem::path ConfigManager::GetHeartbeatFilePath() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return heartbeat_path_;
+}
+
+std::filesystem::path ConfigManager::GetCompanionDataDirectory() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return companion_data_dir_;
+}
+
+std::filesystem::path ConfigManager::GetCompanionLogsDirectory() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return companion_logs_dir_;
 }
 
 std::filesystem::path ConfigManager::GetCompanionRuntimeDirectory() const {

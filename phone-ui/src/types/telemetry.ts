@@ -1,3 +1,23 @@
+export interface CoachStop {
+  progressive: number;
+  isLastStop: boolean;
+  inGameId?: string;
+  name: string;
+  type?: string;
+  typeName?: string;
+  passengersIn: number;
+  passengersOut: number;
+  drivenDistanceKm: number;
+  departurePlanned?: number;
+  departureActual?: number;
+  arrivalPlanned?: number;
+  arrivalActual?: number;
+  delayMinutes?: number;
+  onTime?: boolean;
+  satisfactionAtStop?: number;
+  realTimeEnd?: string;
+}
+
 export interface FleetVehicle {
   fleet_number: string;
   fleet_name: string;
@@ -125,6 +145,33 @@ export interface TelemetryData {
   hardcore_disqualified?: boolean;
   hardcore_disqualify_reason?: string;
 
+  job_category?: 'truck' | 'car' | 'coach' | string;
+  coach_stages_count?: number;
+  coach_current_stage?: number;
+  coach_total_passengers?: number;
+  coach_satisfaction?: number;
+  coach_min_satisfaction?: number;
+  coach_stops?: CoachStop[];
+
+  speed_grace_limit_sec?: number;
+  invalid_grace_limit_sec?: number;
+  overspeed_continuous_sec?: number;
+  invalid_speed_continuous_sec?: number;
+  max_continuous_overspeed_sec?: number;
+  max_continuous_invalid_sec?: number;
+  sustained_race_miles?: boolean;
+  sustained_invalid_stats?: boolean;
+  job_average_speed_kmh?: number;
+
+  current_lateral_g?: number;
+  current_longitudinal_g?: number;
+  max_lateral_g?: number;
+  max_braking_g?: number;
+  harsh_braking_count?: number;
+  sharp_turn_count?: number;
+  hard_accel_count?: number;
+  comfort_score?: number;
+
   has_last_job_receipt?: boolean;
   last_receipt_job_id?: string;
   last_receipt_game_mode?: string;
@@ -147,6 +194,11 @@ export interface TelemetryData {
   last_receipt_stars_fines?: number;
   last_receipt_stars_total?: number;
   last_receipt_disqualify_reason?: string;
+  last_receipt_job_category?: string;
+  last_receipt_passenger_satisfaction?: number;
+  last_receipt_punctuality_rate?: number;
+  last_receipt_comfort_score?: number;
+  last_receipt_total_passengers?: number;
 
   wear_engine: number;
   wear_transmission: number;

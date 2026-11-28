@@ -248,15 +248,26 @@ export const DynamicIsland: React.FC<Props> = ({ telemetry, screenState, activeA
                 style={{
                   fontSize: 12,
                   fontWeight: 500,
-                  color: '#d7e1f0',
+                  color:
+                    (telemetry.invalid_speed_continuous_sec || 0) > 0.2
+                      ? '#f87171'
+                      : (telemetry.overspeed_continuous_sec || 0) > 0.2
+                      ? '#fde047'
+                      : '#d7e1f0',
                   lineHeight: 1.15,
                   whiteSpace: 'nowrap',
                   overflow: 'hidden',
                   textOverflow: 'ellipsis',
                 }}
               >
-                {telemetry.job_active ? (
-                  `-> ${telemetry.city_dst || 'Destination'} (${Math.round(telemetry.nav_distance_km || 0)} km)`
+                {(telemetry.invalid_speed_continuous_sec || 0) > 0.2 ? (
+                  `⚠ >180 km/h (${Math.max(0, (telemetry.invalid_grace_limit_sec || 10) - (telemetry.invalid_speed_continuous_sec || 0)).toFixed(0)}s)`
+                ) : (telemetry.overspeed_continuous_sec || 0) > 0.2 ? (
+                  `⏱ Cooldown: ${Math.max(0, (telemetry.speed_grace_limit_sec || 20) - (telemetry.overspeed_continuous_sec || 0)).toFixed(0)}s`
+                ) : telemetry.job_active ? (
+                  telemetry.job_category === 'coach'
+                    ? `Halte ${Math.min((telemetry.coach_current_stage || 0) + 1, telemetry.coach_stages_count || 1)}/${telemetry.coach_stages_count || 1} • ${Math.round(telemetry.coach_satisfaction ?? 100)}% Sat`
+                    : `-> ${telemetry.city_dst || 'Destination'} (${Math.round(telemetry.nav_distance_km || 0)} km)`
                 ) : (
                   `Fuel: ${fuelPct}%  |  ${Math.round(telemetry.rpm || 0)} RPM`
                 )}

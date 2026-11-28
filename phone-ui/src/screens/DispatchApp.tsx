@@ -48,37 +48,65 @@ export const DispatchApp: React.FC<Props> = ({ telemetry, onBack }) => {
   const accumTruckDmg = (telemetry.job_accum_vehicle_damage ?? 0) * 100;
   const accumTrailerDmg = (telemetry.job_accum_trailer_damage ?? 0) * 100;
 
-  const isAts = telemetry.game_id === 'ats' || telemetry.game_id === 'amtrucks' || telemetry.game_id === '2';
-  const realMilesSpeedLimit = isAts ? 129 : 100; // 80 mph (~128.75 km/h) for ATS, 100 km/h for ETS2
-  const invalidSpeedLimit = isAts ? 210 : 180;   // 130 mph (~209.2 km/h) for ATS, 180 km/h for ETS2
+  const isCoach = telemetry.job_category === 'coach';
+  const coachStops = Array.isArray(telemetry.coach_stops) ? telemetry.coach_stops : [];
+  const coachSatisfaction = telemetry.coach_satisfaction ?? 100;
+  const comfortScore = telemetry.comfort_score ?? 100;
+
+  const isAts =
+    !isCoach &&
+    (telemetry.game_id === 'ats' || telemetry.game_id === 'amtrucks' || telemetry.game_id === '2');
+  const realMilesSpeedLimit = isCoach ? 110 : isAts ? 130 : 100;
+  const invalidSpeedLimit = 180;
+
+  const overspeedSec = telemetry.overspeed_continuous_sec || 0;
+  const invalidSec = telemetry.invalid_speed_continuous_sec || 0;
+  const speedGraceLimit = telemetry.speed_grace_limit_sec || 20;
+  const invalidGraceLimit = telemetry.invalid_grace_limit_sec || 10;
 
   const topSpeedKmh = Math.round(telemetry.job_max_speed_kmh || 0);
-  const isInvalidSpeed = topSpeedKmh > invalidSpeedLimit;
-  const isRaceMiles = topSpeedKmh > realMilesSpeedLimit && topSpeedKmh <= invalidSpeedLimit;
+  const isInvalidSpeed = Boolean(telemetry.sustained_invalid_stats);
+  const isRaceMiles = !isInvalidSpeed && Boolean(telemetry.sustained_race_miles);
+  const isInGraceRace = !isRaceMiles && !isInvalidSpeed && overspeedSec > 0.2;
+  const isInGraceInvalid = !isInvalidSpeed && invalidSec > 0.2;
 
   const fuelUsedL = telemetry.job_fuel_consumed_liters || 0;
   const avgLPer100Km = drivenKm > 5 ? (fuelUsedL / drivenKm) * 100 : 0;
 
-  const cvarList = [
-    telemetry.hc_traffic_ok,
-    telemetry.hc_fatigue_ok,
-    telemetry.hc_police_ok,
-    telemetry.hc_parking_ok,
-    telemetry.hc_road_events_ok,
-    telemetry.hc_rain_prob_ok,
-    telemetry.hc_advanced_coupling_ok,
-    telemetry.hc_fuel_simulation_ok,
-    telemetry.hc_air_brake_ok,
-  ];
+  const cvarList = isCoach
+    ? [
+        telemetry.hc_traffic_ok,
+        telemetry.hc_fatigue_ok,
+        telemetry.hc_police_ok,
+        telemetry.hc_parking_ok,
+        telemetry.hc_road_events_ok,
+        telemetry.hc_rain_prob_ok,
+        telemetry.hc_fuel_simulation_ok,
+        telemetry.hc_air_brake_ok,
+      ]
+    : [
+        telemetry.hc_traffic_ok,
+        telemetry.hc_fatigue_ok,
+        telemetry.hc_police_ok,
+        telemetry.hc_parking_ok,
+        telemetry.hc_road_events_ok,
+        telemetry.hc_rain_prob_ok,
+        telemetry.hc_advanced_coupling_ok,
+        telemetry.hc_fuel_simulation_ok,
+        telemetry.hc_air_brake_ok,
+      ];
+  const totalRequiredCvars = isCoach ? 8 : 9;
   const passedCvars = cvarList.filter(Boolean).length;
-  const allCvarsOk = passedCvars === 9 && !telemetry.hc_forbidden_mods_found;
+  const allCvarsOk = passedCvars === totalRequiredCvars && !telemetry.hc_forbidden_mods_found;
 
   const hcDisqualified =
     Boolean(telemetry.hardcore_disqualified) ||
     telemetry.hardcore_eligible_at_start === false ||
-    Boolean(telemetry.hardcore_auto_park_used) ||
+    (!isCoach && Boolean(telemetry.hardcore_auto_park_used)) ||
     Boolean(telemetry.hardcore_warp_detected) ||
     Boolean(telemetry.hc_forbidden_mods_found) ||
+    (isCoach && coachSatisfaction < 60) ||
+    isRaceMiles ||
     isInvalidSpeed;
 
   const hasReceipt = Boolean(telemetry.has_last_job_receipt);
@@ -435,9 +463,11 @@ export const DispatchApp: React.FC<Props> = ({ telemetry, onBack }) => {
                     >
                       <div style={{ fontSize: 9, color: '#94a3b8' }}>BATAS KECEPATAN</div>
                       <div style={{ fontSize: 11.5, fontWeight: 800, color: '#34d399', marginTop: 1 }}>
-                        ≤ 100 km/h
+                        ≤ {realMilesSpeedLimit} km/h
                       </div>
-                      <div style={{ fontSize: 9, color: '#64748b' }}>Real Miles VTC</div>
+                      <div style={{ fontSize: 9, color: '#64748b' }}>
+                        Cooldown 20 dtk • Coach ≤110
+                      </div>
                     </div>
 
                     <div
@@ -562,20 +592,39 @@ export const DispatchApp: React.FC<Props> = ({ telemetry, onBack }) => {
                   </div>
 
                   <div>
-                    <div style={{ fontSize: 16, fontWeight: 800, color: '#ffffff', lineHeight: 1.2 }}>
-                      {telemetry.cargo || 'General Freight'}
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                      <div style={{ fontSize: 16, fontWeight: 800, color: '#ffffff', lineHeight: 1.2 }}>
+                        {isCoach ? 'Layanan Penumpang Coach' : telemetry.cargo || 'General Freight'}
+                      </div>
+                      {isCoach && (
+                        <span
+                          style={{
+                            fontSize: 9,
+                            fontWeight: 800,
+                            padding: '2px 6px',
+                            borderRadius: 5,
+                            backgroundColor: 'rgba(16, 185, 129, 0.2)',
+                            color: '#34d399',
+                            border: '1px solid rgba(16, 185, 129, 0.35)',
+                          }}
+                        >
+                          COACH
+                        </span>
+                      )}
                     </div>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 7, marginTop: 4, flexWrap: 'wrap' }}>
                       <span className="tabular-nums" style={{ fontSize: 11, color: '#cbd5e1', fontWeight: 600 }}>
-                        Tonase: {((telemetry.cargo_mass_kg || 0) / 1000).toFixed(1)} Ton
+                        {isCoach
+                          ? `Penumpang: ${telemetry.coach_total_passengers || 0} Pax`
+                          : `Tonase: ${((telemetry.cargo_mass_kg || 0) / 1000).toFixed(1)} Ton`}
                       </span>
                       <span style={{ color: '#475569' }}>•</span>
                       <span style={{ fontSize: 11, color: '#38bdf8', fontWeight: 700 }}>
-                        {telemetry.job_market || 'Freight Market'}
+                        {telemetry.job_market || (isCoach ? 'Bus Company Job' : 'Freight Market')}
                       </span>
                       <span style={{ color: '#475569' }}>•</span>
                       <span style={{ fontSize: 10.5, color: '#34d399', fontWeight: 700 }}>
-                        {hasMatchedFleet ? `[${telemetry.fleet_number}]` : 'Truk Sewa'}
+                        {hasMatchedFleet ? `[${telemetry.fleet_number}]` : isCoach ? 'Bus Sewa' : 'Truk Sewa'}
                       </span>
                     </div>
                   </div>
@@ -695,6 +744,206 @@ export const DispatchApp: React.FC<Props> = ({ telemetry, onBack }) => {
                     </div>
                   </div>
 
+                  {/* Live Speed Cooldown Warning Banner (20s Race Miles / 10s Invalid) */}
+                  {(isInGraceInvalid || isInGraceRace) && (
+                    <div
+                      className="tabular-nums"
+                      style={{
+                        backgroundColor: isInGraceInvalid
+                          ? 'rgba(239, 68, 68, 0.2)'
+                          : 'rgba(245, 158, 11, 0.18)',
+                        border: isInGraceInvalid
+                          ? '1px solid rgba(248, 113, 113, 0.5)'
+                          : '1px solid rgba(251, 191, 36, 0.45)',
+                        borderRadius: 10,
+                        padding: '7px 10px',
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        fontSize: 10.5,
+                        color: isInGraceInvalid ? '#fca5a5' : '#fde047',
+                        fontWeight: 700,
+                      }}
+                    >
+                      <span>
+                        {isInGraceInvalid
+                          ? `⚠ >${invalidSpeedLimit} km/h! Turunkan kecepatan:`
+                          : `⏱ >${realMilesSpeedLimit} km/h! Cooldown Real Miles:`}
+                      </span>
+                      <span style={{ fontSize: 12.5, fontWeight: 900 }}>
+                        {isInGraceInvalid
+                          ? `${Math.max(0, invalidGraceLimit - invalidSec).toFixed(1)}s`
+                          : `${Math.max(0, speedGraceLimit - overspeedSec).toFixed(1)}s`}
+                      </span>
+                    </div>
+                  )}
+
+                  {/* Coach Multi-Stop Timeline & Passenger Satisfaction */}
+                  {isCoach && (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                      {/* Satisfaction & Comfort Strip */}
+                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+                        <div
+                          style={{
+                            backgroundColor: 'var(--surface-card-elevated)',
+                            borderRadius: 9,
+                            padding: '6px 8px',
+                          }}
+                        >
+                          <div style={{ fontSize: 8.5, color: '#94a3b8', fontWeight: 700 }}>
+                            KEPUASAN PENUMPANG
+                          </div>
+                          <div
+                            className="tabular-nums"
+                            style={{
+                              fontSize: 13,
+                              fontWeight: 900,
+                              color:
+                                coachSatisfaction >= 80
+                                  ? '#34d399'
+                                  : coachSatisfaction >= 60
+                                  ? '#fbbf24'
+                                  : '#f87171',
+                              marginTop: 1,
+                            }}
+                          >
+                            {coachSatisfaction.toFixed(1)}%
+                          </div>
+                          <div
+                            style={{
+                              width: '100%',
+                              height: 4,
+                              borderRadius: 2,
+                              backgroundColor: 'rgba(15, 23, 42, 0.9)',
+                              marginTop: 4,
+                              overflow: 'hidden',
+                            }}
+                          >
+                            <div
+                              style={{
+                                width: `${Math.min(100, Math.max(0, coachSatisfaction))}%`,
+                                height: '100%',
+                                backgroundColor:
+                                  coachSatisfaction >= 80
+                                    ? '#34d399'
+                                    : coachSatisfaction >= 60
+                                    ? '#fbbf24'
+                                    : '#f87171',
+                              }}
+                            />
+                          </div>
+                        </div>
+
+                        <div
+                          style={{
+                            backgroundColor: 'var(--surface-card-elevated)',
+                            borderRadius: 9,
+                            padding: '6px 8px',
+                          }}
+                        >
+                          <div style={{ fontSize: 8.5, color: '#94a3b8', fontWeight: 700 }}>
+                            KENYAMANAN (G-FORCE)
+                          </div>
+                          <div
+                            className="tabular-nums"
+                            style={{
+                              fontSize: 13,
+                              fontWeight: 900,
+                              color:
+                                comfortScore >= 85
+                                  ? '#34d399'
+                                  : comfortScore >= 65
+                                  ? '#fbbf24'
+                                  : '#f87171',
+                              marginTop: 1,
+                            }}
+                          >
+                            {Math.round(comfortScore)}/100
+                          </div>
+                          <div style={{ fontSize: 8.5, color: '#64748b', marginTop: 2 }}>
+                            Rem: {telemetry.harsh_braking_count || 0} • Belok: {telemetry.sharp_turn_count || 0}
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Stops Timeline */}
+                      {coachStops.length > 0 && (
+                        <div
+                          style={{
+                            backgroundColor: 'var(--surface-card-elevated)',
+                            borderRadius: 10,
+                            padding: '8px 10px',
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: 5,
+                          }}
+                        >
+                          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 9, color: '#38bdf8', fontWeight: 800 }}>
+                            <span>JADWAL HALTE ({Math.min((telemetry.coach_current_stage || 0) + 1, telemetry.coach_stages_count || coachStops.length)}/{telemetry.coach_stages_count || Math.max(1, coachStops.length - 1)})</span>
+                            <span>{telemetry.coach_total_passengers || 0} PAX</span>
+                          </div>
+                          {coachStops.map((st) => {
+                            const curStage = telemetry.coach_current_stage || 0;
+                            const isDone = st.progressive <= curStage && Boolean(st.realTimeEnd || st.progressive === 0);
+                            const isTarget = st.progressive === curStage + 1;
+                            const dotColor = isDone ? '#34d399' : isTarget ? '#fbbf24' : '#475569';
+                            return (
+                              <div
+                                key={`${st.progressive}-${st.name}`}
+                                style={{
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  justifyContent: 'space-between',
+                                  fontSize: 10,
+                                  color: isTarget ? '#ffffff' : isDone ? '#cbd5e1' : '#64748b',
+                                  fontWeight: isTarget ? 700 : 500,
+                                }}
+                              >
+                                <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                                  <span
+                                    style={{
+                                      width: 7,
+                                      height: 7,
+                                      borderRadius: 4,
+                                      backgroundColor: dotColor,
+                                      flexShrink: 0,
+                                    }}
+                                  />
+                                  <span style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                                    {st.name}
+                                  </span>
+                                </div>
+                                <div className="tabular-nums" style={{ display: 'flex', alignItems: 'center', gap: 5, flexShrink: 0 }}>
+                                  <span style={{ fontSize: 9, color: '#94a3b8' }}>
+                                    {st.passengersIn > 0 ? `+${st.passengersIn}` : ''}
+                                    {st.passengersOut > 0 ? ` -${st.passengersOut}` : ''}
+                                  </span>
+                                  {st.progressive > 0 && isDone && (
+                                    <span
+                                      style={{
+                                        fontSize: 8,
+                                        fontWeight: 800,
+                                        padding: '1px 4px',
+                                        borderRadius: 4,
+                                        backgroundColor:
+                                          (st.delayMinutes || 0) > 0
+                                            ? 'rgba(239, 68, 68, 0.2)'
+                                            : 'rgba(52, 211, 153, 0.18)',
+                                        color: (st.delayMinutes || 0) > 0 ? '#f87171' : '#34d399',
+                                      }}
+                                    >
+                                      {(st.delayMinutes || 0) > 0 ? `+${st.delayMinutes}m` : 'ON TIME'}
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
                   {/* Progress Bar & Distance Trio */}
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
                     <div
@@ -802,10 +1051,10 @@ export const DispatchApp: React.FC<Props> = ({ telemetry, onBack }) => {
                       }}
                     >
                       {isInvalidSpeed
-                        ? `INVALID (>${isAts ? '130 mph' : '180 km/h'})`
+                        ? `INVALID (>${invalidSpeedLimit} km/h)`
                         : isRaceMiles
-                        ? `RACE MILES (>${isAts ? '80 mph' : '100 km/h'})`
-                        : `REAL MILES (≤${isAts ? '80 mph' : '100 km/h'})`}
+                        ? `${isCoach ? 'COACHES ' : ''}RACE MILES (>${realMilesSpeedLimit} km/h)`
+                        : `${isCoach ? 'COACHES ' : ''}REAL MILES (≤${realMilesSpeedLimit} km/h)`}
                     </span>
                   </div>
 
@@ -969,15 +1218,15 @@ export const DispatchApp: React.FC<Props> = ({ telemetry, onBack }) => {
                         ) : (
                           <AlertTriangle size={11} color="#fbbf24" />
                         )}
-                        <span>9 Parameter ({passedCvars}/9)</span>
+                        <span>{totalRequiredCvars} Parameter ({passedCvars}/{totalRequiredCvars})</span>
                       </div>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-                        {!telemetry.hardcore_auto_park_used && !telemetry.hardcore_warp_detected ? (
+                        {(!telemetry.hardcore_auto_park_used || isCoach) && !telemetry.hardcore_warp_detected ? (
                           <CheckCircle2 size={11} color="#34d399" />
                         ) : (
                           <XCircle size={11} color="#f87171" />
                         )}
-                        <span>Tanpa AutoPark/Warp</span>
+                        <span>{isCoach ? 'Kepuasan ≥ 60% & No Warp' : 'Tanpa AutoPark/Warp'}</span>
                       </div>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
                         {!isRaceMiles && !isInvalidSpeed ? (
@@ -985,7 +1234,7 @@ export const DispatchApp: React.FC<Props> = ({ telemetry, onBack }) => {
                         ) : (
                           <AlertTriangle size={11} color="#fbbf24" />
                         )}
-                        <span>Real Miles ({isAts ? '≤80 mph' : '≤100 km/h'})</span>
+                        <span>Real Miles (≤{realMilesSpeedLimit} km/h)</span>
                       </div>
                     </div>
 
@@ -1089,11 +1338,29 @@ export const DispatchApp: React.FC<Props> = ({ telemetry, onBack }) => {
                   </div>
 
                   <div>
-                    <div style={{ fontSize: 14.5, fontWeight: 800, color: '#ffffff' }}>
-                      Kontrak Selesai ({telemetry.last_receipt_game_mode || telemetry.server_mode || 'Singleplayer'})
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                      <div style={{ fontSize: 14.5, fontWeight: 800, color: '#ffffff' }}>
+                        Kontrak Selesai ({telemetry.last_receipt_game_mode || telemetry.server_mode || 'Singleplayer'})
+                      </div>
+                      {telemetry.last_receipt_job_category === 'coach' && (
+                        <span
+                          style={{
+                            fontSize: 9,
+                            fontWeight: 800,
+                            padding: '1px 6px',
+                            borderRadius: 5,
+                            backgroundColor: 'rgba(16, 185, 129, 0.2)',
+                            color: '#34d399',
+                          }}
+                        >
+                          COACH
+                        </span>
+                      )}
                     </div>
                     <div className="tabular-nums" style={{ fontSize: 11, color: '#94a3b8', marginTop: 2 }}>
                       Jarak Tempuh: {Math.round(telemetry.last_receipt_distance_km || 0).toLocaleString('id-ID')} km
+                      {telemetry.last_receipt_job_category === 'coach' &&
+                        ` • ${telemetry.last_receipt_total_passengers || 0} Pax • Kepuasan ${(telemetry.last_receipt_passenger_satisfaction || 0).toFixed(1)}%`}
                     </div>
                   </div>
 
@@ -1271,8 +1538,20 @@ export const DispatchApp: React.FC<Props> = ({ telemetry, onBack }) => {
                   <div className="tabular-nums" style={{ display: 'flex', flexDirection: 'column', gap: 5, fontSize: 11 }}>
                     {[
                       { label: 'Jarak Tempuh Rute', stars: telemetry.last_receipt_stars_distance || 0 },
-                      { label: 'Beban Tonase Kargo', stars: telemetry.last_receipt_stars_mass || 0 },
-                      { label: 'Keamanan Kargo (Damage)', stars: telemetry.last_receipt_stars_damage || 0 },
+                      {
+                        label:
+                          telemetry.last_receipt_job_category === 'coach'
+                            ? 'Kepuasan Penumpang'
+                            : 'Beban Tonase Kargo',
+                        stars: telemetry.last_receipt_stars_mass || 0,
+                      },
+                      {
+                        label:
+                          telemetry.last_receipt_job_category === 'coach'
+                            ? 'Keamanan Armada (Damage)'
+                            : 'Keamanan Kargo (Damage)',
+                        stars: telemetry.last_receipt_stars_damage || 0,
+                      },
                       { label: 'Efisiensi Bahan Bakar', stars: telemetry.last_receipt_stars_fuel || 0 },
                       { label: 'Kepatuhan Lalu Lintas', stars: telemetry.last_receipt_stars_fines || 0 },
                     ].map((row) => (

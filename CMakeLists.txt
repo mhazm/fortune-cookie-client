@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.20)
 # Enable MSVC_RUNTIME_LIBRARY target property support (CMP0091)
 cmake_policy(SET CMP0091 NEW)
 
-project(NismaraTracker VERSION 1.0.3 LANGUAGES C CXX)
+project(NismaraTracker VERSION 1.0.4 LANGUAGES C CXX)
 
 # Enforce 64-bit target architecture
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
@@ -39,13 +39,25 @@ set(IMGUI_SOURCES
 # Suppress third-party warnings on vendor files so our own code compiles cleanly under /W4
 set_source_files_properties(${MINHOOK_SOURCES} ${IMGUI_SOURCES} PROPERTIES COMPILE_FLAGS "/W0")
 
+# Generate Windows DLL Version Resource (File Description, Company, File Version in Explorer)
+set(NISMARA_VERSION_RC "${CMAKE_CURRENT_BINARY_DIR}/nismara_version.rc")
+configure_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/version.rc.in"
+    "${NISMARA_VERSION_RC}"
+    @ONLY
+)
+
 # NismaraTracker Plugin Sources
 set(NISMARA_SOURCES
     src/dllmain.cpp
     src/NismaraTracker.def
+    ${NISMARA_VERSION_RC}
     src/core/telemetry_state.cpp
+    src/core/client_security.cpp
     src/core/config_manager.cpp
+    src/core/logger.cpp
     src/core/api_client.cpp
+    src/core/discord_rpc.cpp
     src/core/server_detector.cpp
     src/core/profile_validator.cpp
     src/core/scs_callbacks.cpp
@@ -113,6 +125,9 @@ target_link_libraries(NismaraTracker PRIVATE
     iphlpapi.lib
     ws2_32.lib
     shell32.lib
+    advapi32.lib
+    crypt32.lib
+    bcrypt.lib
     delayimp.lib
     Ultralight.lib
     UltralightCore.lib

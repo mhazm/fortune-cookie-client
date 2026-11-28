@@ -6,11 +6,9 @@
 
 namespace nismara::core {
 
-inline constexpr const char* DEFAULT_PRODUCTION_API_URL = "http://103.150.101.154:3100";
-
 struct PluginConfig {
     std::string driver_token{};
-    std::string api_base_url{DEFAULT_PRODUCTION_API_URL};
+    std::string api_base_url{};
     std::string steam_id{}; // Prepared for future automatic SteamID64 verification
     int toggle_hotkey_vk{0x7A}; // Default: VK_F11 (0x7A)
     bool overlay_start_visible{false};
@@ -24,6 +22,13 @@ struct PluginConfig {
     // Draggable Phone Position on Screen (-1.0f indicates default alignment)
     float phone_pos_x{-1.0f};
     float phone_pos_y{-1.0f};
+
+    // Native In-Game Discord Rich Presence (active only while ETS2/ATS runs)
+    bool discord_rpc_enabled{true};
+
+    // Optional User-Configured Game Home Directories (Documents/<Game> override from Companion Settings)
+    std::string ets2_home_dir{};
+    std::string ats_home_dir{};
 };
 
 /**
@@ -106,8 +111,20 @@ public:
     std::filesystem::path GetHeartbeatFilePath() const;
 
     /**
+     * @brief Returns the centralized Nismara Companion data directory
+     *        (%LOCALAPPDATA%\Nismara Companion\data).
+     */
+    std::filesystem::path GetCompanionDataDirectory() const;
+
+    /**
+     * @brief Returns the centralized Nismara Companion logs directory
+     *        (%LOCALAPPDATA%\Nismara Companion\logs).
+     */
+    std::filesystem::path GetCompanionLogsDirectory() const;
+
+    /**
      * @brief Resolves the directory where Ultralight runtime DLLs and ICU assets reside
-     *        (%LOCALAPPDATA%\Nismara Companion\runtime).
+     *        (%LOCALAPPDATA%\Nismara Companion\resources\runtime).
      */
     std::filesystem::path GetCompanionRuntimeDirectory() const;
 
@@ -126,7 +143,10 @@ private:
     mutable std::mutex mutex_;
     PluginConfig config_{};
     std::filesystem::path game_user_dir_{};
+    std::filesystem::path companion_data_dir_{};
+    std::filesystem::path companion_logs_dir_{};
     std::filesystem::path config_path_{};
+    std::filesystem::path session_path_{};
     std::filesystem::path wallpapers_dir_{};
     std::filesystem::path heartbeat_path_{};
 };

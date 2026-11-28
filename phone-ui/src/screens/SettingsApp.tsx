@@ -3,8 +3,6 @@ import { TelemetryData } from '../types/telemetry';
 import {
   ChevronLeft,
   RefreshCw,
-  Eye,
-  EyeOff,
   ShieldCheck,
   ShieldAlert,
   CheckCircle2,
@@ -23,7 +21,6 @@ interface Props {
 
 export const SettingsApp: React.FC<Props> = ({ telemetry, onBack }) => {
   const [tab, setTab] = useState<'system' | 'hardcore'>('system');
-  const [showToken, setShowToken] = useState(false);
   const [isSyncing, setIsSyncing] = useState(false);
   const [isScanning, setIsScanning] = useState(false);
 
@@ -31,15 +28,17 @@ export const SettingsApp: React.FC<Props> = ({ telemetry, onBack }) => {
   const rawToken = telemetry.driver_token || '';
   const hasToken = rawToken.length > 0;
   const maskedToken = hasToken
-    ? rawToken.length > 8
+    ? rawToken.includes('•')
+      ? rawToken
+      : rawToken.length > 8
       ? `${rawToken.slice(0, 8)}••••••••••••`
       : 'NSM-••••••••••••'
     : 'Belum Dikonfigurasi';
 
   const isAuth = telemetry.account_authenticated !== false && Boolean(telemetry.driver_name);
-  const osVersion = telemetry.os_version || 'Nismara OS v1.0.3-beta';
-  const buildVersion = telemetry.build_version || 'Build 1.0.3-beta-x64';
-  const pluginVersion = telemetry.plugin_version || '1.0.3-beta';
+  const osVersion = telemetry.os_version || 'Nismara OS v1.0.4-beta';
+  const buildVersion = telemetry.build_version || 'Build 1.0.4-beta-x64';
+  const pluginVersion = telemetry.plugin_version || '1.0.4-beta';
 
   // 9 Hardcore Simulation Parameters from ProfileValidator (tablet_gui.cpp:3415-3484)
   const hcChecks = [
@@ -395,7 +394,7 @@ export const SettingsApp: React.FC<Props> = ({ telemetry, onBack }) => {
                 </div>
               </div>
 
-              {/* Token Row with Show/Hide */}
+              {/* Token Row (Masked + DPAPI Sealed) */}
               <div>
                 <div
                   style={{
@@ -406,27 +405,18 @@ export const SettingsApp: React.FC<Props> = ({ telemetry, onBack }) => {
                   }}
                 >
                   <span style={{ fontSize: 10.5, color: '#94a3b8', fontWeight: 600 }}>
-                    Driver Token (nismara_config.dat)
+                    Sesi Driver (Terenkripsi DPAPI)
                   </span>
                   {hasToken && (
-                    <button
-                      onClick={() => setShowToken(!showToken)}
+                    <span
                       style={{
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: 3,
-                        fontSize: 10,
+                        fontSize: 9.5,
                         fontWeight: 700,
-                        color: '#38bdf8',
-                        background: 'none',
-                        border: 'none',
-                        cursor: 'pointer',
-                        padding: 0,
+                        color: '#34d399',
                       }}
                     >
-                      {showToken ? <EyeOff size={11} /> : <Eye size={11} />}
-                      <span>{showToken ? 'Hide' : 'Show'}</span>
-                    </button>
+                      LOCKED
+                    </span>
                   )}
                 </div>
                 <div
@@ -441,7 +431,7 @@ export const SettingsApp: React.FC<Props> = ({ telemetry, onBack }) => {
                     wordBreak: 'break-all',
                   }}
                 >
-                  {showToken && hasToken ? rawToken : maskedToken}
+                  {maskedToken}
                 </div>
               </div>
 

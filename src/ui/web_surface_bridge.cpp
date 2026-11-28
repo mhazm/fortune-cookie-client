@@ -14,12 +14,14 @@
 #endif
 
 #include "core/config_manager.hpp"
+#include "core/client_security.hpp"
 #include "core/profile_validator.hpp"
 #include "core/telemetry_state.hpp"
 #include "core/api_client.hpp"
 #include "ui/tablet_gui.hpp"
 
 #include "json.hpp"
+#include <cmath>
 #include <filesystem>
 #include <iostream>
 
@@ -524,6 +526,56 @@ void WebSurfaceBridge::DispatchTelemetry() {
         j["hardcore_disqualified"] = snap.hardcore_disqualified;
         j["hardcore_disqualify_reason"] = snap.hardcore_disqualify_reason;
 
+        // Coach / Bus Job & Universal Speed Cooldown & Comfort G-Force
+        j["job_category"] = snap.job_category;
+        j["coach_stages_count"] = snap.coach_stages_count;
+        j["coach_current_stage"] = snap.coach_current_stage;
+        j["coach_total_passengers"] = snap.coach_total_passengers;
+        j["coach_satisfaction"] = std::round(snap.coach_satisfaction * 1000.0f) / 10.0f;
+        j["coach_min_satisfaction"] = std::round(snap.coach_min_satisfaction * 1000.0f) / 10.0f;
+        {
+            nlohmann::json stops_arr = nlohmann::json::array();
+            for (const auto& st : snap.coach_stops) {
+                stops_arr.push_back({
+                    {"progressive", st.progressive},
+                    {"isLastStop", st.is_last_stop},
+                    {"inGameId", st.in_game_id},
+                    {"name", st.name},
+                    {"type", st.type},
+                    {"typeName", st.type_name},
+                    {"passengersIn", st.passengers_in},
+                    {"passengersOut", st.passengers_out},
+                    {"drivenDistanceKm", std::round(st.driven_distance_km)},
+                    {"departurePlanned", st.departure_planned},
+                    {"departureActual", st.departure_actual},
+                    {"arrivalPlanned", st.arrival_planned},
+                    {"arrivalActual", st.arrival_actual},
+                    {"delayMinutes", st.delay_minutes},
+                    {"onTime", st.on_time},
+                    {"satisfactionAtStop", st.satisfaction_at_stop},
+                    {"realTimeEnd", st.real_time_end}
+                });
+            }
+            j["coach_stops"] = std::move(stops_arr);
+        }
+        j["speed_grace_limit_sec"] = snap.speed_grace_limit_sec;
+        j["invalid_grace_limit_sec"] = snap.invalid_grace_limit_sec;
+        j["overspeed_continuous_sec"] = snap.overspeed_continuous_sec;
+        j["invalid_speed_continuous_sec"] = snap.invalid_speed_continuous_sec;
+        j["max_continuous_overspeed_sec"] = snap.max_continuous_overspeed_sec;
+        j["max_continuous_invalid_sec"] = snap.max_continuous_invalid_sec;
+        j["sustained_race_miles"] = snap.sustained_race_miles;
+        j["sustained_invalid_stats"] = snap.sustained_invalid_stats;
+        j["job_average_speed_kmh"] = snap.job_average_speed_kmh;
+        j["current_lateral_g"] = snap.current_lateral_g;
+        j["current_longitudinal_g"] = snap.current_longitudinal_g;
+        j["max_lateral_g"] = snap.max_lateral_g;
+        j["max_braking_g"] = snap.max_braking_g;
+        j["harsh_braking_count"] = snap.harsh_braking_count;
+        j["sharp_turn_count"] = snap.sharp_turn_count;
+        j["hard_accel_count"] = snap.hard_accel_count;
+        j["comfort_score"] = snap.comfort_score;
+
         // Last Job Paycheck Receipt
         j["has_last_job_receipt"] = snap.has_last_job_receipt;
         j["last_receipt_job_id"] = snap.last_receipt_job_id;
@@ -547,6 +599,11 @@ void WebSurfaceBridge::DispatchTelemetry() {
         j["last_receipt_stars_fines"] = snap.last_receipt_stars_fines;
         j["last_receipt_stars_total"] = snap.last_receipt_stars_total;
         j["last_receipt_disqualify_reason"] = snap.last_receipt_disqualify_reason;
+        j["last_receipt_job_category"] = snap.last_receipt_job_category;
+        j["last_receipt_passenger_satisfaction"] = snap.last_receipt_passenger_satisfaction;
+        j["last_receipt_punctuality_rate"] = snap.last_receipt_punctuality_rate;
+        j["last_receipt_comfort_score"] = snap.last_receipt_comfort_score;
+        j["last_receipt_total_passengers"] = snap.last_receipt_total_passengers;
 
         // Damage
         j["wear_engine"] = snap.wear_engine;
@@ -606,10 +663,11 @@ void WebSurfaceBridge::DispatchTelemetry() {
         const auto cfg = core::ConfigManager::Instance().GetConfig();
         j["auto_lock_on_close"] = cfg.auto_lock_on_close;
         j["phone_frame_color"] = cfg.phone_frame_color;
-        j["driver_token"] = cfg.driver_token;
-        j["api_base_url"] = cfg.api_base_url;
+        j["driver_token"] = core::security::MaskTokenPreview(cfg.driver_token);
+        j["has_driver_token"] = !cfg.driver_token.empty();
+        j["api_base_url"] = "Nismara Official Cloud (Secured)";
 #ifndef NISMARA_VERSION
-#define NISMARA_VERSION "1.0.3-beta"
+#define NISMARA_VERSION "1.0.4-beta"
 #endif
         j["plugin_version"] = NISMARA_VERSION;
         j["os_version"] = std::string("Nismara OS v") + NISMARA_VERSION;
