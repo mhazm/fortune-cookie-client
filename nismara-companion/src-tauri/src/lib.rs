@@ -2,6 +2,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+mod security;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -9,7 +11,7 @@ use std::sync::{
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 #[cfg(target_os = "windows")]
 use std::ffi::OsStr;
@@ -47,12 +49,10 @@ pub struct SystemStatus {
     pub gatekeeper_active: bool,
 }
 
-pub const DEFAULT_API_BASE_URL: &str = "http://103.150.101.154:3100";
-
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct PluginConfigPayload {
-    pub driver_token: String,
-    pub api_base_url: String,
+    pub has_token: bool,
+    pub token_preview: String,
     pub ets2_config_path: String,
     pub ats_config_path: String,
 }
@@ -100,7 +100,7 @@ fn get_home_dir() -> Option<PathBuf> {
     None
 }
 
-fn get_primary_game_user_dir(game_id: &str) -> PathBuf {
+fn detect_default_game_user_dir(game_id: &str) -> PathBuf {
     let folder_name = if game_id == "ats" {
         "American Truck Simulator"
     } else {
@@ -110,15 +110,15 @@ fn get_primary_game_user_dir(game_id: &str) -> PathBuf {
     if let Some(home) = get_home_dir() {
         #[cfg(target_os = "windows")]
         {
-            let docs = home.join("Documents");
+            let docs = home.join("Documents").join(folder_name);
             if docs.exists() {
-                return docs.join(folder_name);
+                return docs;
             }
-            let onedrive_docs = home.join("OneDrive").join("Documents");
+            let onedrive_docs = home.join("OneDrive").join("Documents").join(folder_name);
             if onedrive_docs.exists() {
-                return onedrive_docs.join(folder_name);
+                return onedrive_docs;
             }
-            return docs.join(folder_name);
+            return docs;
         }
 
         #[cfg(target_os = "macos")]
@@ -142,6 +142,22 @@ fn get_primary_game_user_dir(game_id: &str) -> PathBuf {
     }
 
     PathBuf::from(folder_name)
+}
+
+fn get_primary_game_user_dir(game_id: &str) -> PathBuf {
+    let cfg_path = get_companion_data_dir().join("config.dat");
+    let map = read_kv_config(&cfg_path);
+    let key = if game_id == "ats" { "ats_home_dir" } else { "ets2_home_dir" };
+    if let Some(custom) = map.get(key) {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.exists() && p.is_dir() {
+                return p;
+            }
+        }
+    }
+    detect_default_game_user_dir(game_id)
 }
 
 /// Returns all candidate user data directories for a game (including Steam Proton prefixes on Linux)
@@ -175,41 +191,262 @@ fn get_all_game_user_dirs(game_id: &str, libraries: &[PathBuf]) -> Vec<PathBuf> 
     dirs
 }
 
-fn write_heartbeat_files() {
+fn get_companion_root_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+            let trimmed = local_app_data.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed).join("Nismara Companion");
+            }
+        }
+    }
+    if let Some(home) = get_home_dir() {
+        return home.join(".local").join("share").join("Nismara Companion");
+    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn get_companion_data_dir() -> PathBuf {
+    let dir = get_companion_root_dir().join("data");
+    let _ = fs::create_dir_all(&dir);
+    let _ = fs::create_dir_all(dir.join("wallpapers"));
+    dir
+}
+
+fn get_companion_logs_dir() -> PathBuf {
+    let dir = get_companion_root_dir().join("logs");
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+fn format_local_timestamp() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    // Civil date/time in UTC+7 (WIB) without extra crate dependency
+    let wib = secs + 7 * 3600;
+    let days = (wib / 86400) as i64;
+    let rem = wib % 86400;
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sec = rem % 60;
+    // Howard Hinnant civil_from_days algorithm
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", year, m, d, hour, min, sec)
+}
+
+fn companion_log(level: &str, message: &str) {
+    use std::io::Write;
+    let logs_dir = get_companion_logs_dir();
+    let log_path = logs_dir.join("companion.log");
+
+    // Auto-rotate at 5 MB
+    if let Ok(meta) = fs::metadata(&log_path) {
+        if meta.len() >= 5 * 1024 * 1024 {
+            let prev = logs_dir.join("companion.prev.log");
+            let _ = fs::remove_file(&prev);
+            let _ = fs::rename(&log_path, &prev);
+        }
+    }
+
+    if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(&log_path) {
+        let _ = writeln!(file, "{} [{}] {}", format_local_timestamp(), level, message);
+    }
+}
+
+fn install_panic_crash_logger() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic_info| {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let crash_path = get_companion_logs_dir().join(format!("crash_companion_{}.log", ts));
+        let report = format!(
+            "=== NISMARA COMPANION CRASH REPORT ===\n\
+             Timestamp : {}\n\
+             Version   : v{}\n\
+             OS        : {} ({})\n\
+             Details   : {}\n\
+             ======================================\n",
+            format_local_timestamp(),
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            panic_info
+        );
+        let _ = fs::write(&crash_path, &report);
+        companion_log("ERROR", &format!("PANIC CRASH saved to {:?}: {}", crash_path, panic_info));
+        default_hook(panic_info);
+    }));
+}
+
+fn cleanup_stale_up_directory() {
+    let mut candidates = vec![get_companion_root_dir().join("_up_")];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let up = dir.join("_up_");
+            if !candidates.contains(&up) {
+                candidates.push(up);
+            }
+        }
+    }
+    for up in candidates {
+        if up.exists() && up.is_dir() {
+            if fs::remove_dir_all(&up).is_ok() {
+                companion_log("INFO ", &format!("Cleaned up legacy folder: {:?}", up));
+            }
+        }
+    }
+}
+
+fn migrate_legacy_documents_storage() {
+    let data_dir = get_companion_data_dir();
+    let dst_sess = data_dir.join("session.dat");
+    let dst_cfg = data_dir.join("config.dat");
+    let dst_walls = data_dir.join("wallpapers");
+    let _ = fs::create_dir_all(&dst_walls);
+
+    for game_id in ["ets2", "ats"] {
+        let old_dir = get_primary_game_user_dir(game_id);
+        if !old_dir.exists() {
+            continue;
+        }
+
+        let old_sess = old_dir.join("nismara_session.dat");
+        if old_sess.exists() {
+            if !dst_sess.exists() {
+                let _ = fs::copy(&old_sess, &dst_sess);
+            }
+            let _ = fs::remove_file(&old_sess);
+            companion_log("INFO ", &format!("Migrated legacy session from {:?}", old_sess));
+        }
+
+        let old_cfg = old_dir.join("nismara_config.dat");
+        if old_cfg.exists() {
+            if !dst_cfg.exists() {
+                let _ = fs::copy(&old_cfg, &dst_cfg);
+            }
+            let _ = fs::remove_file(&old_cfg);
+            companion_log("INFO ", &format!("Migrated legacy config from {:?}", old_cfg));
+        }
+
+        let old_hb = old_dir.join("nismara_companion_alive.lock");
+        if old_hb.exists() {
+            let _ = fs::remove_file(&old_hb);
+        }
+
+        let old_dbg = old_dir.join("nismara_debug.log");
+        if old_dbg.exists() {
+            let _ = fs::remove_file(&old_dbg);
+        }
+
+        let old_tdbg = old_dir.join("nismara_tracker_debug.log");
+        if old_tdbg.exists() {
+            let _ = fs::remove_file(&old_tdbg);
+        }
+
+        let old_walls = old_dir.join("wallpapers");
+        if old_walls.exists() && old_walls.is_dir() {
+            if let Ok(entries) = fs::read_dir(&old_walls) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_file() {
+                        if let Some(name) = p.file_name() {
+                            let target = dst_walls.join(name);
+                            if !target.exists() {
+                                let _ = fs::copy(&p, &target);
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = fs::remove_dir_all(&old_walls);
+        }
+    }
+}
+
+fn log_startup_diagnostics() {
+    companion_log(
+        "INFO ",
+        &format!(
+            "Nismara Companion launch (v{}) | OS: {} ({}) | Host: {}",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            security::get_device_name()
+        ),
+    );
+    companion_log("INFO ", &format!(" - Install dir: {:?}", get_companion_root_dir()));
+    companion_log("INFO ", &format!(" - Data dir   : {:?}", get_companion_data_dir()));
+    companion_log("INFO ", &format!(" - Logs dir   : {:?}", get_companion_logs_dir()));
+
     let steam_opt = get_steam_path();
     let libraries = steam_opt
         .as_ref()
         .map(|sp| get_all_steam_library_folders(sp))
         .unwrap_or_default();
+    let games = detect_games(&libraries, None, None, None, None);
 
+    let bundled_dll = find_bundled_plugin_source("NismaraTracker.dll");
+    let bundled_hash = bundled_dll
+        .as_deref()
+        .and_then(security::sha256_file_hex_upper)
+        .unwrap_or_else(|| "N/A".to_string());
+
+    for g in &games {
+        if g.is_installed {
+            companion_log("INFO ", &format!("Game directory OK ({}): {}", g.id, g.exe_path));
+            if g.id == "ets2" || g.id == "ats" {
+                companion_log("INFO ", &format!(" - Game docs ({}): {}", g.id, g.user_data_dir));
+                let p_path = PathBuf::from(&g.plugin_path);
+                if p_path.exists() {
+                    let ingame_hash = security::sha256_file_hex_upper(&p_path)
+                        .unwrap_or_else(|| "ERR".to_string());
+                    companion_log("INFO ", &format!(" - Telemetry ({}) installed hash: {}", g.id, ingame_hash));
+                    companion_log("INFO ", &format!(" - Telemetry ({}) bundled   hash: {}", g.id, bundled_hash));
+                    if ingame_hash == bundled_hash {
+                        companion_log("INFO ", &format!(" - Telemetry OK ({})", g.id));
+                    } else {
+                        companion_log("WARN ", &format!(" - Telemetry hash mismatch ({}) -> update queued", g.id));
+                    }
+                } else {
+                    companion_log("WARN ", &format!(" - Telemetry plugin not installed yet ({})", g.id));
+                }
+            }
+        } else {
+            companion_log("INFO ", &format!("Game not detected ({})", g.id));
+        }
+    }
+}
+
+fn write_heartbeat_files() {
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let payload = format!("alive={}\npid={}\n", ts, std::process::id());
-
-    for game_id in ["ets2", "ats"] {
-        for dir in get_all_game_user_dirs(game_id, &libraries) {
-            let _ = fs::create_dir_all(&dir);
-            let hb = dir.join("nismara_companion_alive.lock");
-            let _ = fs::write(&hb, &payload);
-        }
-    }
+    let hb = get_companion_data_dir().join("companion_alive.lock");
+    let _ = fs::write(&hb, &payload);
 }
 
 fn cleanup_heartbeat_files() {
-    let steam_opt = get_steam_path();
-    let libraries = steam_opt
-        .as_ref()
-        .map(|sp| get_all_steam_library_folders(sp))
-        .unwrap_or_default();
-
-    for game_id in ["ets2", "ats"] {
-        for dir in get_all_game_user_dirs(game_id, &libraries) {
-            let hb = dir.join("nismara_companion_alive.lock");
-            let _ = fs::remove_file(&hb);
-        }
-    }
+    let hb = get_companion_data_dir().join("companion_alive.lock");
+    let _ = fs::remove_file(&hb);
 }
 
 fn create_companion_gatekeeper() -> CompanionGatekeeperGuard {
@@ -947,7 +1184,7 @@ fn read_kv_config(path: &Path) -> BTreeMap<String, String> {
     map
 }
 
-fn write_kv_config(path: &Path, driver_token: &str, api_base_url: &str) -> Result<(), String> {
+fn write_clean_kv_config(path: &Path, rpc_override: Option<bool>) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("Gagal membuat folder konfigurasi {:?}: {}", parent, e))?;
@@ -955,20 +1192,8 @@ fn write_kv_config(path: &Path, driver_token: &str, api_base_url: &str) -> Resul
         let _ = fs::create_dir_all(wallpapers);
     }
 
-    let mut existing = read_kv_config(path);
-    let clean_url = api_base_url.trim().trim_end_matches('/');
-    let final_url = if clean_url.is_empty()
-        || clean_url == "http://localhost:3100"
-        || clean_url == "http://localhost:3000"
-        || clean_url == "http://127.0.0.1:3100"
-    {
-        DEFAULT_API_BASE_URL
-    } else {
-        clean_url
-    };
-
-    existing.insert("driver_token".to_string(), driver_token.trim().to_string());
-    existing.insert("api_base_url".to_string(), final_url.to_string());
+    // Preserve only non-sensitive UI preferences (never persist driver_token or api_base_url plaintext)
+    let existing = read_kv_config(path);
 
     let steam_id = existing.get("steam_id").cloned().unwrap_or_default();
     let hotkey = existing
@@ -995,64 +1220,213 @@ fn write_kv_config(path: &Path, driver_token: &str, api_base_url: &str) -> Resul
         .get("auto_lock_on_close")
         .cloned()
         .unwrap_or_else(|| "1".to_string());
+    let pos_x = existing
+        .get("phone_pos_x")
+        .cloned()
+        .unwrap_or_else(|| "-1".to_string());
+    let pos_y = existing
+        .get("phone_pos_y")
+        .cloned()
+        .unwrap_or_else(|| "-1".to_string());
+    let discord_rpc = match rpc_override {
+        Some(true) => "1".to_string(),
+        Some(false) => "0".to_string(),
+        None => existing
+            .get("discord_rpc_enabled")
+            .cloned()
+            .unwrap_or_else(|| "1".to_string()),
+    };
+    let ets2_home_dir = existing.get("ets2_home_dir").cloned().unwrap_or_default();
+    let ats_home_dir = existing.get("ats_home_dir").cloned().unwrap_or_default();
 
     let serialized = format!(
         "# Nismara OS iPhone 16 Simulation Unit Configuration\n\
-         driver_token={}\n\
-         api_base_url={}\n\
          steam_id={}\n\
          toggle_hotkey_vk={}\n\
          overlay_start_visible={}\n\
          lockscreen_wallpaper={}\n\
          homescreen_wallpaper={}\n\
          phone_frame_color={}\n\
-         auto_lock_on_close={}\n",
-        driver_token.trim(),
-        final_url,
+         auto_lock_on_close={}\n\
+         phone_pos_x={}\n\
+         phone_pos_y={}\n\
+         discord_rpc_enabled={}\n\
+         ets2_home_dir={}\n\
+         ats_home_dir={}\n",
         steam_id,
         hotkey,
         start_vis,
         lock_wall,
         home_wall,
         frame_col,
-        auto_lock
+        auto_lock,
+        pos_x,
+        pos_y,
+        discord_rpc,
+        ets2_home_dir,
+        ats_home_dir
     );
 
     fs::write(path, serialized)
         .map_err(|e| format!("Gagal menyimpan {:?}: {}", path, e))
 }
 
+#[derive(Serialize)]
+struct GameHomeDirsPayload {
+    ets2_custom_home: String,
+    ats_custom_home: String,
+    ets2_effective_home: String,
+    ats_effective_home: String,
+    ets2_home_valid: bool,
+    ats_home_valid: bool,
+}
+
+fn build_game_home_dirs_payload() -> GameHomeDirsPayload {
+    let cfg_path = get_companion_data_dir().join("config.dat");
+    let map = read_kv_config(&cfg_path);
+    let ets2_custom = map.get("ets2_home_dir").cloned().unwrap_or_default();
+    let ats_custom = map.get("ats_home_dir").cloned().unwrap_or_default();
+
+    let ets2_eff = get_primary_game_user_dir("ets2");
+    let ats_eff = get_primary_game_user_dir("ats");
+
+    let is_valid_home = |p: &Path| {
+        p.exists()
+            && p.is_dir()
+            && (p.join("config.cfg").exists()
+                || p.join("game.log.txt").exists()
+                || p.join("profiles").exists()
+                || p.join("steam_profiles").exists())
+    };
+
+    GameHomeDirsPayload {
+        ets2_custom_home: ets2_custom,
+        ats_custom_home: ats_custom,
+        ets2_effective_home: ets2_eff.to_string_lossy().to_string(),
+        ats_effective_home: ats_eff.to_string_lossy().to_string(),
+        ets2_home_valid: is_valid_home(&ets2_eff),
+        ats_home_valid: is_valid_home(&ats_eff),
+    }
+}
+
+#[tauri::command]
+fn get_game_home_dirs() -> GameHomeDirsPayload {
+    build_game_home_dirs_payload()
+}
+
+#[tauri::command]
+fn save_game_home_dirs(ets2_home_dir: String, ats_home_dir: String) -> Result<GameHomeDirsPayload, String> {
+    let cfg_path = get_companion_data_dir().join("config.dat");
+    let mut existing = read_kv_config(&cfg_path);
+    existing.insert("ets2_home_dir".to_string(), ets2_home_dir.trim().to_string());
+    existing.insert("ats_home_dir".to_string(), ats_home_dir.trim().to_string());
+
+    let steam_id = existing.get("steam_id").cloned().unwrap_or_default();
+    let hotkey = existing.get("toggle_hotkey_vk").cloned().unwrap_or_else(|| "122".to_string());
+    let start_vis = existing.get("overlay_start_visible").cloned().unwrap_or_else(|| "0".to_string());
+    let lock_wall = existing.get("lockscreen_wallpaper").cloned().unwrap_or_else(|| "preset:ultramarine".to_string());
+    let home_wall = existing.get("homescreen_wallpaper").cloned().unwrap_or_else(|| "preset:midnight".to_string());
+    let frame_col = existing.get("phone_frame_color").cloned().unwrap_or_else(|| "0".to_string());
+    let auto_lock = existing.get("auto_lock_on_close").cloned().unwrap_or_else(|| "1".to_string());
+    let pos_x = existing.get("phone_pos_x").cloned().unwrap_or_else(|| "-1".to_string());
+    let pos_y = existing.get("phone_pos_y").cloned().unwrap_or_else(|| "-1".to_string());
+    let discord_rpc = existing.get("discord_rpc_enabled").cloned().unwrap_or_else(|| "1".to_string());
+    let ets2_h = existing.get("ets2_home_dir").cloned().unwrap_or_default();
+    let ats_h = existing.get("ats_home_dir").cloned().unwrap_or_default();
+
+    let serialized = format!(
+        "# Nismara OS iPhone 16 Simulation Unit Configuration\n\
+         steam_id={}\n\
+         toggle_hotkey_vk={}\n\
+         overlay_start_visible={}\n\
+         lockscreen_wallpaper={}\n\
+         homescreen_wallpaper={}\n\
+         phone_frame_color={}\n\
+         auto_lock_on_close={}\n\
+         phone_pos_x={}\n\
+         phone_pos_y={}\n\
+         discord_rpc_enabled={}\n\
+         ets2_home_dir={}\n\
+         ats_home_dir={}\n",
+        steam_id, hotkey, start_vis, lock_wall, home_wall, frame_col, auto_lock, pos_x, pos_y, discord_rpc, ets2_h, ats_h
+    );
+
+    if let Some(parent) = cfg_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    fs::write(&cfg_path, serialized).map_err(|e| format!("Gagal menyimpan Game Home Directory: {}", e))?;
+    companion_log(
+        "INFO ",
+        &format!(
+            "Saved Game Home Directories -> ETS2: '{}' | ATS: '{}'",
+            if ets2_h.is_empty() { "<auto>" } else { &ets2_h },
+            if ats_h.is_empty() { "<auto>" } else { &ats_h }
+        ),
+    );
+    Ok(build_game_home_dirs_payload())
+}
+
+fn read_sealed_session_token() -> Option<String> {
+    let sess_path = get_companion_data_dir().join("session.dat");
+    let content = fs::read_to_string(&sess_path).ok()?;
+    security::unprotect_token(&content)
+}
+
+fn write_sealed_session_token(driver_token: &str) -> Result<(), String> {
+    let data_dir = get_companion_data_dir();
+    let sess_path = data_dir.join("session.dat");
+    let clean_token = driver_token.trim();
+    if clean_token.is_empty() {
+        let _ = fs::remove_file(&sess_path);
+        companion_log("INFO ", "Driver session cleared (logout).");
+    } else {
+        let sealed = security::protect_token(clean_token)?;
+        fs::write(&sess_path, format!("{}\n", sealed))
+            .map_err(|e| format!("Gagal menyimpan sesi terenkripsi {:?}: {}", sess_path, e))?;
+        companion_log("INFO ", "Driver session sealed (DPAPI) in centralized data/session.dat.");
+    }
+    let cfg_path = data_dir.join("config.dat");
+    write_clean_kv_config(&cfg_path, None)
+}
+
+fn resolve_driver_token_with_migration() -> String {
+    migrate_legacy_documents_storage();
+
+    let cfg_path = get_companion_data_dir().join("config.dat");
+    if let Some(tok) = read_sealed_session_token() {
+        let map = read_kv_config(&cfg_path);
+        if map.contains_key("driver_token") || map.contains_key("api_base_url") {
+            let _ = write_clean_kv_config(&cfg_path, None);
+        }
+        return tok;
+    }
+
+    // Legacy plaintext migration from data/config.dat -> DPAPI data/session.dat
+    let map = read_kv_config(&cfg_path);
+    if let Some(t) = map.get("driver_token") {
+        let trimmed = t.trim();
+        if !trimmed.is_empty() {
+            let _ = write_sealed_session_token(trimmed);
+            return trimmed.to_string();
+        }
+    }
+
+    String::new()
+}
+
 #[tauri::command]
 async fn get_plugin_config() -> Result<PluginConfigPayload, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let ets2_dir = get_primary_game_user_dir("ets2");
-        let ats_dir = get_primary_game_user_dir("ats");
-        let ets2_cfg = ets2_dir.join("nismara_config.dat");
-        let ats_cfg = ats_dir.join("nismara_config.dat");
-
-        let mut map = read_kv_config(&ets2_cfg);
-        if map.is_empty() {
-            map = read_kv_config(&ats_cfg);
-        }
-
-        let driver_token = map.get("driver_token").cloned().unwrap_or_default();
-        let raw_url = map.get("api_base_url").cloned().unwrap_or_default();
-        let clean_raw = raw_url.trim().trim_end_matches('/');
-        let api_base_url = if clean_raw.is_empty()
-            || clean_raw == "http://localhost:3100"
-            || clean_raw == "http://localhost:3000"
-            || clean_raw == "http://127.0.0.1:3100"
-        {
-            DEFAULT_API_BASE_URL.to_string()
-        } else {
-            clean_raw.to_string()
-        };
+        let data_cfg = get_companion_data_dir().join("config.dat");
+        let token = resolve_driver_token_with_migration();
+        let has_token = !token.is_empty();
+        let token_preview = security::mask_token_preview(&token);
 
         PluginConfigPayload {
-            driver_token,
-            api_base_url,
-            ets2_config_path: ets2_cfg.to_string_lossy().to_string(),
-            ats_config_path: ats_cfg.to_string_lossy().to_string(),
+            has_token,
+            token_preview,
+            ets2_config_path: data_cfg.to_string_lossy().to_string(),
+            ats_config_path: data_cfg.to_string_lossy().to_string(),
         }
     })
     .await
@@ -1061,46 +1435,374 @@ async fn get_plugin_config() -> Result<PluginConfigPayload, String> {
 
 #[tauri::command]
 async fn save_plugin_config(
-    driver_token: String,
-    api_base_url: String,
+    driver_token: Option<String>,
 ) -> Result<PluginConfigPayload, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let steam_opt = get_steam_path();
-        let libraries = steam_opt
-            .as_ref()
-            .map(|sp| get_all_steam_library_folders(sp))
-            .unwrap_or_default();
-
-        let clean_url = api_base_url.trim().trim_end_matches('/');
-        let final_api_url = if clean_url.is_empty()
-            || clean_url == "http://localhost:3100"
-            || clean_url == "http://localhost:3000"
-            || clean_url == "http://127.0.0.1:3100"
-        {
-            DEFAULT_API_BASE_URL.to_string()
-        } else {
-            clean_url.to_string()
+        let target_token = match driver_token {
+            Some(tok) => tok.trim().to_string(),
+            None => resolve_driver_token_with_migration(),
         };
 
-        for game_id in ["ets2", "ats"] {
-            for dir in get_all_game_user_dirs(game_id, &libraries) {
-                let cfg_path = dir.join("nismara_config.dat");
-                write_kv_config(&cfg_path, &driver_token, &final_api_url)?;
-            }
-        }
+        write_sealed_session_token(&target_token)?;
 
-        let ets2_cfg = get_primary_game_user_dir("ets2").join("nismara_config.dat");
-        let ats_cfg = get_primary_game_user_dir("ats").join("nismara_config.dat");
-
+        let data_cfg = get_companion_data_dir().join("config.dat");
         Ok(PluginConfigPayload {
-            driver_token: driver_token.trim().to_string(),
-            api_base_url: final_api_url,
-            ets2_config_path: ets2_cfg.to_string_lossy().to_string(),
-            ats_config_path: ats_cfg.to_string_lossy().to_string(),
+            has_token: !target_token.is_empty(),
+            token_preview: security::mask_token_preview(&target_token),
+            ets2_config_path: data_cfg.to_string_lossy().to_string(),
+            ats_config_path: data_cfg.to_string_lossy().to_string(),
         })
     })
     .await
     .map_err(|e| format!("Failed to save plugin config: {}", e))?
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct DiscordLoginInitPayload {
+    pub session_id: String,
+    pub auth_url: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct DiscordLoginPollPayload {
+    pub status: String,
+    pub driver_name: Option<String>,
+    pub has_token: bool,
+    pub error_code: Option<String>,
+    pub discord_invite_url: Option<String>,
+    pub message: Option<String>,
+}
+
+#[tauri::command]
+async fn start_discord_login() -> Result<DiscordLoginInitPayload, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let resp = security::perform_signed_http(
+            "POST",
+            "/api/tracker/auth/discord/init",
+            Some("{}"),
+            None,
+            env!("CARGO_PKG_VERSION"),
+            None,
+        )?;
+        let parsed: serde_json::Value = serde_json::from_str(&resp.body)
+            .map_err(|_| format!("Respon server tidak valid (HTTP {})", resp.status))?;
+
+        if resp.status >= 400 || !parsed.get("success").and_then(|v| v.as_bool()).unwrap_or(false) {
+            let msg = parsed
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Gagal memulai login Discord");
+            return Err(msg.to_string());
+        }
+
+        let session_id = parsed
+            .get("sessionId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let auth_url = parsed
+            .get("authUrl")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+
+        if session_id.is_empty() || auth_url.is_empty() {
+            return Err("Server tidak mengembalikan tautan otorisasi Discord.".to_string());
+        }
+
+        let _ = tauri_plugin_opener::open_url(&auth_url, None::<&str>);
+
+        Ok(DiscordLoginInitPayload {
+            session_id,
+            auth_url,
+        })
+    })
+    .await
+    .map_err(|e| format!("Failed to start Discord login: {}", e))?
+}
+
+#[tauri::command]
+async fn poll_discord_login(
+    session_id: String,
+    window: tauri::WebviewWindow,
+) -> Result<DiscordLoginPollPayload, String> {
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let body = serde_json::json!({ "sessionId": session_id }).to_string();
+        let resp = security::perform_signed_http(
+            "POST",
+            "/api/tracker/auth/discord/poll",
+            Some(&body),
+            None,
+            env!("CARGO_PKG_VERSION"),
+            None,
+        )?;
+        let parsed: serde_json::Value = serde_json::from_str(&resp.body)
+            .map_err(|_| format!("Respon poll tidak valid (HTTP {})", resp.status))?;
+
+        if resp.status >= 400 || !parsed.get("success").and_then(|v| v.as_bool()).unwrap_or(false) {
+            let msg = parsed
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Gagal memeriksa status login Discord");
+            return Err(msg.to_string());
+        }
+
+        let status = parsed
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("pending")
+            .to_string();
+
+        if status == "completed" {
+            let raw_token = parsed
+                .get("token")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let driver_name = parsed
+                .get("driverName")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+
+            if raw_token.is_empty() {
+                return Err("Token sesi tidak diterima dari server.".to_string());
+            }
+
+            // Seal token directly into centralized DPAPI data/session.dat (never exposed to JS)
+            write_sealed_session_token(&raw_token)?;
+            companion_log(
+                "INFO ",
+                &format!(
+                    "Discord OAuth2 Login OK: {}",
+                    driver_name.as_deref().unwrap_or("Driver")
+                ),
+            );
+
+            return Ok(DiscordLoginPollPayload {
+                status: "completed".to_string(),
+                driver_name,
+                has_token: true,
+                error_code: None,
+                discord_invite_url: None,
+                message: None,
+            });
+        }
+
+        if status == "rejected" {
+            companion_log("WARN ", "Discord OAuth2 Login rejected: account is not an active Nismara driver.");
+        }
+
+        Ok(DiscordLoginPollPayload {
+            status,
+            driver_name: None,
+            has_token: false,
+            error_code: parsed.get("errorCode").and_then(|v| v.as_str()).map(|s| s.to_string()),
+            discord_invite_url: parsed
+                .get("discordInviteUrl")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+            message: parsed.get("message").and_then(|v| v.as_str()).map(|s| s.to_string()),
+        })
+    })
+    .await
+    .map_err(|e| format!("Failed to poll Discord login: {}", e))??;
+
+    if result.status == "completed" || result.status == "rejected" {
+        set_windows_efficiency_mode(false);
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+        let _ = window.emit("companion-visibility", true);
+    }
+
+    Ok(result)
+}
+
+#[tauri::command]
+async fn get_rpc_setting() -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = get_companion_data_dir().join("config.dat");
+        let map = read_kv_config(&cfg);
+        if let Some(val) = map.get("discord_rpc_enabled") {
+            let v = val.trim().to_lowercase();
+            return !(v == "0" || v == "false" || v == "off");
+        }
+        true
+    })
+    .await
+    .map_err(|e| format!("Failed to read RPC setting: {}", e))
+}
+
+#[tauri::command]
+async fn set_rpc_setting(enabled: bool) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg_path = get_companion_data_dir().join("config.dat");
+        write_clean_kv_config(&cfg_path, Some(enabled))?;
+        companion_log(
+            "INFO ",
+            &format!("Discord Rich Presence setting updated: {}", if enabled { "ON" } else { "OFF" }),
+        );
+        Ok(enabled)
+    })
+    .await
+    .map_err(|e| format!("Failed to save RPC setting: {}", e))?
+}
+
+#[tauri::command]
+fn open_logs_folder() -> Result<(), String> {
+    let dir = get_companion_logs_dir();
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer")
+            .arg(&dir)
+            .spawn()
+            .map_err(|e| format!("Gagal membuka folder log: {}", e))?;
+        return Ok(());
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        tauri_plugin_opener::open_path(&dir, None::<&str>)
+            .map_err(|e| format!("Gagal membuka folder log: {}", e))
+    }
+}
+
+fn detect_running_game_name() -> Option<&'static str> {
+    if is_process_running("eurotrucks2") {
+        Some("Euro Truck Simulator 2")
+    } else if is_process_running("amtrucks") {
+        Some("American Truck Simulator")
+    } else {
+        None
+    }
+}
+
+#[tauri::command]
+async fn fetch_driver_profile() -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let token = resolve_driver_token_with_migration();
+        if token.trim().is_empty() {
+            return Err("Token driver belum dikonfigurasi.".to_string());
+        }
+        let active_game = detect_running_game_name();
+        let resp = security::perform_signed_http(
+            "GET",
+            "/api/tracker/me",
+            None,
+            Some(&token),
+            env!("CARGO_PKG_VERSION"),
+            active_game,
+        )?;
+        let parsed: serde_json::Value = serde_json::from_str(&resp.body)
+            .map_err(|_| format!("Respon server tidak valid (HTTP {})", resp.status))?;
+        if resp.status >= 400 {
+            let msg = parsed
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Autentikasi gagal");
+            return Err(msg.to_string());
+        }
+        Ok(parsed)
+    })
+    .await
+    .map_err(|e| format!("Failed to fetch profile: {}", e))?
+}
+
+#[tauri::command]
+async fn fetch_tracker_version() -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let resp = security::perform_signed_http(
+            "GET",
+            "/api/tracker/version",
+            None,
+            None,
+            env!("CARGO_PKG_VERSION"),
+            None,
+        )?;
+        serde_json::from_str::<serde_json::Value>(&resp.body)
+            .map_err(|_| format!("Respon versi tidak valid (HTTP {})", resp.status))
+    })
+    .await
+    .map_err(|e| format!("Failed to check version: {}", e))?
+}
+
+#[tauri::command]
+async fn fetch_tracker_news(force_refresh: bool) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let token = resolve_driver_token_with_migration();
+        let endpoint = if force_refresh {
+            "/api/tracker/news?refresh=1"
+        } else {
+            "/api/tracker/news"
+        };
+        let tok_opt = if token.is_empty() { None } else { Some(token.as_str()) };
+        let resp = security::perform_signed_http(
+            "GET",
+            endpoint,
+            None,
+            tok_opt,
+            env!("CARGO_PKG_VERSION"),
+            None,
+        )?;
+        if resp.status >= 400 {
+            return Err(format!("HTTP {}", resp.status));
+        }
+        serde_json::from_str::<serde_json::Value>(&resp.body)
+            .map_err(|_| "Respon berita tidak valid".to_string())
+    })
+    .await
+    .map_err(|e| format!("Failed to fetch news: {}", e))?
+}
+
+#[tauri::command]
+async fn fetch_tracker_events() -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let token = resolve_driver_token_with_migration();
+        let tok_opt = if token.is_empty() { None } else { Some(token.as_str()) };
+        let resp = security::perform_signed_http(
+            "GET",
+            "/api/tracker/events",
+            None,
+            tok_opt,
+            env!("CARGO_PKG_VERSION"),
+            None,
+        )?;
+        if resp.status >= 400 {
+            return Err(format!("Server status {}", resp.status));
+        }
+        serde_json::from_str::<serde_json::Value>(&resp.body)
+            .map_err(|_| "Respon event tidak valid".to_string())
+    })
+    .await
+    .map_err(|e| format!("Failed to fetch events: {}", e))?
+}
+
+#[tauri::command]
+async fn fetch_tracker_changelog(fresh: Option<bool>) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let token = resolve_driver_token_with_migration();
+        let tok_opt = if token.is_empty() { None } else { Some(token.as_str()) };
+        let path = if fresh.unwrap_or(false) {
+            "/api/tracker/changelog?fresh=1"
+        } else {
+            "/api/tracker/changelog"
+        };
+        let resp = security::perform_signed_http(
+            "GET",
+            path,
+            None,
+            tok_opt,
+            env!("CARGO_PKG_VERSION"),
+            None,
+        )?;
+        if resp.status >= 400 {
+            return Err(format!("Server status {}", resp.status));
+        }
+        serde_json::from_str::<serde_json::Value>(&resp.body)
+            .map_err(|_| "Respon changelog tidak valid".to_string())
+    })
+    .await
+    .map_err(|e| format!("Failed to fetch changelog: {}", e))?
 }
 
 #[tauri::command]
@@ -1306,24 +2008,185 @@ fn select_executable_file(title: String) -> Option<String> {
 }
 
 #[tauri::command]
+fn select_directory(title: String) -> Option<String> {
+    rfd::FileDialog::new()
+        .set_title(&title)
+        .pick_folder()
+        .map(|p| p.to_string_lossy().to_string())
+}
+
+static ALLOW_APP_EXIT: AtomicBool = AtomicBool::new(false);
+static EFFICIENCY_MODE_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "windows")]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn SetProcessWorkingSetSize(
+        h_process: windows_sys::Win32::Foundation::HANDLE,
+        dw_minimum_working_set_size: usize,
+        dw_maximum_working_set_size: usize,
+    ) -> i32;
+}
+
+/// Toggle Windows 11 Efficiency Mode (EcoQoS / green leaf in Task Manager)
+/// by combining ProcessPowerThrottling (ExecutionSpeed) + IDLE_PRIORITY_CLASS.
+#[cfg(target_os = "windows")]
+fn set_windows_efficiency_mode(enabled: bool) {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, ProcessPowerThrottling, SetPriorityClass, SetProcessInformation,
+        IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
+    };
+
+    let prev = EFFICIENCY_MODE_ACTIVE.swap(enabled, Ordering::SeqCst);
+    if prev == enabled {
+        return;
+    }
+
+    unsafe {
+        let handle = GetCurrentProcess();
+        let throttling = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+            StateMask: if enabled {
+                PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+            } else {
+                0
+            },
+        };
+
+        let _ = SetProcessInformation(
+            handle,
+            ProcessPowerThrottling,
+            &throttling as *const _ as *const std::ffi::c_void,
+            std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        );
+
+        let priority = if enabled {
+            IDLE_PRIORITY_CLASS
+        } else {
+            NORMAL_PRIORITY_CLASS
+        };
+        let _ = SetPriorityClass(handle, priority);
+
+        if enabled {
+            // Ask Windows Memory Manager to trim unused working set pages while sleeping in tray
+            let _ = SetProcessWorkingSetSize(handle, usize::MAX, usize::MAX);
+        }
+    }
+
+    companion_log(
+        "INFO ",
+        if enabled {
+            "Windows Efficiency Mode ENABLED (EcoQoS + Idle Priority + Working Set Trimmed)."
+        } else {
+            "Windows Efficiency Mode DISABLED (Normal Priority restored)."
+        },
+    );
+}
+
+#[cfg(not(target_os = "windows"))]
+fn set_windows_efficiency_mode(enabled: bool) {
+    EFFICIENCY_MODE_ACTIVE.store(enabled, Ordering::SeqCst);
+}
+
+#[cfg(target_os = "windows")]
+fn trim_process_working_set() {
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    unsafe {
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn trim_process_working_set() {}
+
+/// Destroy the WebView2 UI window so all msedgewebview2.exe child processes exit (0 MB RAM),
+/// while keeping the Rust process, System Tray icon, and Win32 Gatekeeper Mutex alive.
+fn enter_tray_sleep_mode(window: &tauri::WebviewWindow) {
+    let _ = window.emit("companion-visibility", false);
+    companion_log("INFO ", "Entering Ultra-Low-Power Tray Mode (destroying WebView2 window).");
+    let _ = window.destroy();
+    set_windows_efficiency_mode(true);
+}
+
+/// Deferred variant for IPC commands (hide_to_tray, launch_client) so the Ok(...) response
+/// cleanly reaches the frontend before WebView2 tears down.
+fn enter_tray_sleep_mode_delayed(window: tauri::WebviewWindow) {
+    let _ = window.emit("companion-visibility", false);
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(160));
+        companion_log("INFO ", "Entering Ultra-Low-Power Tray Mode (destroying WebView2 window).");
+        let _ = window.destroy();
+        set_windows_efficiency_mode(true);
+    });
+}
+
+/// Wake up from Tray Mode: disable Efficiency Mode and either restore or freshly recreate
+/// the `"main"` WebviewWindow from `tauri.conf.json`.
+fn open_or_restore_main_window(app: &tauri::AppHandle) {
+    set_windows_efficiency_mode(false);
+
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+        let _ = w.emit("companion-visibility", true);
+        return;
+    }
+
+    if let Some(win_cfg) = app.config().app.windows.first().cloned() {
+        match tauri::WebviewWindowBuilder::from_config(app, &win_cfg) {
+            Ok(builder) => match builder.build() {
+                Ok(w) => {
+                    let _ = w.show();
+                    let _ = w.set_focus();
+                    companion_log("INFO ", "Recreated main WebView2 window from Tray Mode.");
+                }
+                Err(e) => {
+                    companion_log("ERROR", &format!("Failed to build recreated main window: {}", e));
+                }
+            },
+            Err(e) => {
+                companion_log("ERROR", &format!("Failed to prepare main window config: {}", e));
+            }
+        }
+    }
+}
+
+#[tauri::command]
+fn is_window_active(window: tauri::WebviewWindow) -> bool {
+    let visible = window.is_visible().unwrap_or(false);
+    let minimized = window.is_minimized().unwrap_or(false);
+    visible && !minimized
+}
+
+#[tauri::command]
 fn hide_to_tray(window: tauri::WebviewWindow) -> Result<(), String> {
-    window.hide().map_err(|e| e.to_string())
+    enter_tray_sleep_mode_delayed(window);
+    Ok(())
 }
 
 #[tauri::command]
 fn show_window(window: tauri::WebviewWindow) -> Result<(), String> {
+    set_windows_efficiency_mode(false);
     window.show().map_err(|e| e.to_string())?;
     window.unminimize().map_err(|e| e.to_string())?;
-    window.set_focus().map_err(|e| e.to_string())
+    let res = window.set_focus().map_err(|e| e.to_string());
+    let _ = window.emit("companion-visibility", true);
+    res
 }
 
 #[tauri::command]
 fn minimize_window(window: tauri::WebviewWindow) -> Result<(), String> {
+    set_windows_efficiency_mode(true);
     window.minimize().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 fn quit_app(app: tauri::AppHandle) {
+    ALLOW_APP_EXIT.store(true, Ordering::SeqCst);
+    set_windows_efficiency_mode(false);
     app.exit(0);
 }
 
@@ -1389,8 +2252,9 @@ fn launch_client(client_id: String, custom_path: Option<String>, window: tauri::
         _ => return Err(format!("Identifier klien '{}' tidak dikenal", client_id)),
     }
 
-    // Auto hide window to system tray when game starts
-    let _ = window.hide();
+    // Auto enter Ultra-Low-Power Tray Mode (destroy WebView2 + enable Efficiency Mode) when game starts
+    companion_log("INFO ", &format!("Launched game/client: {}", client_id));
+    enter_tray_sleep_mode_delayed(window);
 
     Ok(format!("Klien {} berhasil diluncurkan", client_id))
 }
@@ -1402,6 +2266,11 @@ fn launch_game(game_id: String, window: tauri::WebviewWindow) -> Result<String, 
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    install_panic_crash_logger();
+    cleanup_stale_up_directory();
+    migrate_legacy_documents_storage();
+    log_startup_diagnostics();
+
     let gatekeeper_guard = create_companion_gatekeeper();
 
     tauri::Builder::default()
@@ -1425,16 +2294,14 @@ pub fn run() {
                     .on_menu_event(|app, event| {
                         match event.id().as_ref() {
                             "show" => {
-                                if let Some(w) = app.get_webview_window("main") {
-                                    let _ = w.show();
-                                    let _ = w.unminimize();
-                                    let _ = w.set_focus();
-                                }
+                                open_or_restore_main_window(app);
                             }
                             "portal" => {
                                 let _ = tauri_plugin_opener::open_url("https://transport.nismara.web.id", None::<&str>);
                             }
                             "quit" => {
+                                ALLOW_APP_EXIT.store(true, Ordering::SeqCst);
+                                set_windows_efficiency_mode(false);
                                 app.exit(0);
                             }
                             _ => {}
@@ -1448,13 +2315,15 @@ pub fn run() {
                         } = event {
                             let app = tray.app_handle();
                             if let Some(w) = app.get_webview_window("main") {
-                                if w.is_visible().unwrap_or(false) {
-                                    let _ = w.hide();
+                                let is_active = w.is_visible().unwrap_or(false)
+                                    && !w.is_minimized().unwrap_or(false);
+                                if is_active {
+                                    enter_tray_sleep_mode(&w);
                                 } else {
-                                    let _ = w.show();
-                                    let _ = w.unminimize();
-                                    let _ = w.set_focus();
+                                    open_or_restore_main_window(app);
                                 }
+                            } else {
+                                open_or_restore_main_window(app);
                             }
                         }
                     })
@@ -1463,11 +2332,35 @@ pub fn run() {
 
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                api.prevent_close();
-                let _ = window.hide();
+        .on_window_event(|window, event| match event {
+            tauri::WindowEvent::CloseRequested { .. } => {
+                // Allow the WebView2 window to close & release all msedgewebview2.exe processes.
+                // RunEvent::ExitRequested below prevents the Rust tray process & Gatekeeper from exiting.
+                let _ = window.emit("companion-visibility", false);
+                companion_log(
+                    "INFO ",
+                    "Window closed -> switching to Ultra-Low-Power Tray Mode (WebView2 unloaded).",
+                );
             }
+            tauri::WindowEvent::Destroyed => {
+                if window.label() == "main" && !ALLOW_APP_EXIT.load(Ordering::SeqCst) {
+                    set_windows_efficiency_mode(true);
+                    // Trim working set again once WebView2 COM objects finish releasing
+                    std::thread::spawn(|| {
+                        std::thread::sleep(Duration::from_millis(450));
+                        if EFFICIENCY_MODE_ACTIVE.load(Ordering::SeqCst) {
+                            trim_process_working_set();
+                        }
+                    });
+                }
+            }
+            tauri::WindowEvent::Resized(_) => {
+                if window.label() == "main" {
+                    let minimized = window.is_minimized().unwrap_or(false);
+                    set_windows_efficiency_mode(minimized);
+                }
+            }
+            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
             get_system_status,
@@ -1477,12 +2370,33 @@ pub fn run() {
             launch_client,
             get_plugin_config,
             save_plugin_config,
+            start_discord_login,
+            poll_discord_login,
+            get_rpc_setting,
+            set_rpc_setting,
+            open_logs_folder,
+            fetch_driver_profile,
+            fetch_tracker_version,
+            fetch_tracker_news,
+            fetch_tracker_events,
+            fetch_tracker_changelog,
             select_executable_file,
+            select_directory,
+            get_game_home_dirs,
+            save_game_home_dirs,
+            is_window_active,
             hide_to_tray,
             show_window,
             minimize_window,
             quit_app
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Nismara Companion");
+        .build(tauri::generate_context!())
+        .expect("error while building Nismara Companion")
+        .run(|_app_handle, event| {
+            if let tauri::RunEvent::ExitRequested { api, .. } = event {
+                if !ALLOW_APP_EXIT.load(Ordering::SeqCst) {
+                    api.prevent_exit();
+                }
+            }
+        });
 }
