@@ -31,6 +31,19 @@ public:
      */
     bool IsInstalled() const noexcept { return installed_.load(); }
 
+    /**
+     * @brief Safely toggles the Companion Phone overlay (respecting Gatekeeper & Cabin Driving checks).
+     *        Can be invoked from WndProc (keyboard/mouse) or ControllerHotkey (gamepad/steering wheel).
+     */
+    void TriggerOverlayToggle();
+
+    /**
+     * @brief Enters capture mode so the next keyboard or mouse side button press becomes the new hotkey.
+     */
+    void StartKeyboardCapture();
+    void CancelKeyboardCapture();
+    bool IsCapturingKeyboard() const noexcept { return capturing_keyboard_.load(); }
+
 private:
     WndProcHook() = default;
     ~WndProcHook() = default;
@@ -41,6 +54,7 @@ private:
     WNDPROC original_wndproc_{nullptr};
     bool is_unicode_{true};
     std::atomic<bool> installed_{false};
+    std::atomic<bool> capturing_keyboard_{false};
 };
 
 } // namespace nismara::hooks

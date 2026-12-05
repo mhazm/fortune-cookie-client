@@ -431,6 +431,110 @@ pub fn unprotect_token(sealed: &str) -> Option<String> {
     win_crypto::dpapi_unprotect(sealed)
 }
 
+const JOB_VAULT_PREFIX: &str = "NSMJOB1:";
+const JOB_VAULT_DOMAIN: &str = "nismara:job-vault:v1|";
+const JOB_VAULT_MAC_PREFIX: &[u8] = b"NSMJOB1|";
+
+fn derive_job_vault_key(driver_token: &str) -> [u8; 32] {
+    let mut base_key = unmask_hmac_key();
+    let msg = format!("{}{}", JOB_VAULT_DOMAIN, driver_token);
+    let derived = hmac_sha256_bytes(&base_key, msg.as_bytes());
+    for b in &mut base_key {
+        *b = 0;
+    }
+    derived
+}
+
+fn apply_sha256_ctr_xor(vault_key: &[u8; 32], nonce: &[u8], input: &[u8]) -> Vec<u8> {
+    let mut ctr_buf = [0u8; 52];
+    ctr_buf[..32].copy_from_slice(vault_key);
+    ctr_buf[32..48].copy_from_slice(&nonce[..16]);
+
+    let mut out = vec![0u8; input.len()];
+    let mut counter: u32 = 0;
+    let mut offset = 0usize;
+    while offset < input.len() {
+        ctr_buf[48..52].copy_from_slice(&counter.to_be_bytes());
+        let keystream = sha256_bytes(&ctr_buf);
+        let chunk = (input.len() - offset).min(32);
+        for i in 0..chunk {
+            out[offset + i] = input[offset + i] ^ keystream[i];
+        }
+        offset += chunk;
+        counter = counter.wrapping_add(1);
+    }
+    for b in &mut ctr_buf {
+        *b = 0;
+    }
+    out
+}
+
+#[allow(dead_code)]
+pub fn seal_job_vault_blob(plaintext_utf8: &str, driver_token: &str) -> Option<String> {
+    if driver_token.is_empty() {
+        return None;
+    }
+    let mut vault_key = derive_job_vault_key(driver_token);
+    let nonce = win_crypto::random_bytes_16();
+    let ciphertext = apply_sha256_ctr_xor(&vault_key, &nonce, plaintext_utf8.as_bytes());
+
+    let mut mac_input = Vec::with_capacity(JOB_VAULT_MAC_PREFIX.len() + 16 + ciphertext.len());
+    mac_input.extend_from_slice(JOB_VAULT_MAC_PREFIX);
+    mac_input.extend_from_slice(&nonce);
+    mac_input.extend_from_slice(&ciphertext);
+    let mac = hmac_sha256_bytes(&vault_key, &mac_input);
+    for b in &mut vault_key {
+        *b = 0;
+    }
+
+    let mut blob = Vec::with_capacity(16 + ciphertext.len() + 32);
+    blob.extend_from_slice(&nonce);
+    blob.extend_from_slice(&ciphertext);
+    blob.extend_from_slice(&mac);
+
+    Some(format!("{}{}", JOB_VAULT_PREFIX, base64_encode(&blob)))
+}
+
+pub fn unseal_job_vault_blob(sealed: &str, driver_token: &str) -> Option<String> {
+    if driver_token.is_empty() {
+        return None;
+    }
+    let stripped = sealed.trim().strip_prefix(JOB_VAULT_PREFIX)?;
+    let blob = base64_decode(stripped)?;
+    if blob.len() < 48 {
+        return None;
+    }
+
+    let nonce = &blob[..16];
+    let ct_len = blob.len() - 48;
+    let ciphertext = &blob[16..16 + ct_len];
+    let provided_mac = &blob[16 + ct_len..];
+
+    let mut vault_key = derive_job_vault_key(driver_token);
+    let mut mac_input = Vec::with_capacity(JOB_VAULT_MAC_PREFIX.len() + 16 + ct_len);
+    mac_input.extend_from_slice(JOB_VAULT_MAC_PREFIX);
+    mac_input.extend_from_slice(nonce);
+    mac_input.extend_from_slice(ciphertext);
+    let expected_mac = hmac_sha256_bytes(&vault_key, &mac_input);
+
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= expected_mac[i] ^ provided_mac[i];
+    }
+    if diff != 0 {
+        for b in &mut vault_key {
+            *b = 0;
+        }
+        return None;
+    }
+
+    let plaintext = apply_sha256_ctr_xor(&vault_key, nonce, ciphertext);
+    for b in &mut vault_key {
+        *b = 0;
+    }
+    String::from_utf8(plaintext).ok()
+}
+
 pub fn sanitize_header_value(raw: &str, max_len: usize) -> String {
     let filtered: String = raw
         .chars()
@@ -892,5 +996,27 @@ mod tests {
         assert!(!sealed.contains(token));
         let restored = unprotect_token(&sealed).expect("DPAPI unseal failed");
         assert_eq!(restored, token);
+    }
+
+    #[test]
+    fn job_vault_roundtrip_and_tamper_rejected() {
+        let token = "NSM-TEST-VAULT-TOKEN-99999";
+        let json = r#"{"clientJobUuid":"550e8400-e29b-41d4-a716-446655440000","distanceKm":1941.2,"cargoName":"Milk"}"#;
+        let sealed = seal_job_vault_blob(json, token).expect("seal failed");
+        assert!(sealed.starts_with("NSMJOB1:"));
+        assert!(!sealed.contains("Milk"));
+
+        let restored = unseal_job_vault_blob(&sealed, token).expect("unseal failed");
+        assert_eq!(restored, json);
+
+        // Wrong token must fail MAC check
+        assert!(unseal_job_vault_blob(&sealed, "NSM-WRONG-TOKEN").is_none());
+
+        // Flip 1 character inside base64 payload -> must fail MAC check
+        let mut tampered = sealed.clone().into_bytes();
+        let idx = tampered.len() - 6;
+        tampered[idx] = if tampered[idx] == b'A' { b'B' } else { b'A' };
+        let tampered_str = String::from_utf8(tampered).unwrap();
+        assert!(unseal_job_vault_blob(&tampered_str, token).is_none());
     }
 }

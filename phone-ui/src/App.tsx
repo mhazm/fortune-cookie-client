@@ -14,14 +14,54 @@ import { PenaltyApp } from './screens/PenaltyApp';
 import { SettingsApp } from './screens/SettingsApp';
 import { WallpapersApp } from './screens/WallpapersApp';
 
+const THEME_GRADIENTS: Record<string, string> = {
+  ultramarine: 'linear-gradient(180deg, #1e3a8a 0%, #1e1b4b 40%, #020617 100%)',
+  midnight: 'linear-gradient(180deg, #1e293b 0%, #0f172a 40%, #000000 100%)',
+  cyberpunk: 'linear-gradient(180deg, #701a75 0%, #3b0764 40%, #020617 100%)',
+  executive: 'linear-gradient(180deg, #78350f 0%, #292524 40%, #000000 100%)',
+  sunset: 'linear-gradient(180deg, #881337 0%, #7c2d12 40%, #020617 100%)',
+};
+
+function resolveWallpaperStyle(spec: string | undefined, fallbackKey: string): React.CSSProperties {
+  const clean = (spec || '').trim();
+  if (!clean || clean.startsWith('preset:')) {
+    const key = clean.startsWith('preset:') ? clean.slice(7) : fallbackKey;
+    return {
+      background: THEME_GRADIENTS[key] || THEME_GRADIENTS[fallbackKey] || THEME_GRADIENTS.ultramarine,
+    };
+  }
+  const filename = clean.startsWith('file:') ? clean.slice(5) : clean;
+  const safeName = encodeURIComponent(filename);
+  return {
+    backgroundImage: `linear-gradient(180deg, rgba(2,6,23,0.34) 0%, rgba(2,6,23,0.18) 45%, rgba(2,6,23,0.52) 100%), url("file:///wallpapers/${safeName}")`,
+    backgroundSize: 'cover',
+    backgroundPosition: 'center',
+    backgroundRepeat: 'no-repeat',
+    backgroundColor: '#020617',
+  };
+}
+
 export const App: React.FC = () => {
   const { telemetry, lockPhone, unlockPhone } = useNismaraNative();
   const [screenState, setScreenState] = useState<PhoneScreenState>('lock');
   const [activeApp, setActiveApp] = useState<PhoneAppId>('dispatch');
-  const [theme, setTheme] = useState('ultramarine');
+  const [localLockSpec, setLocalLockSpec] = useState<string>('preset:ultramarine');
+  const [localHomeSpec, setLocalHomeSpec] = useState<string>('preset:midnight');
   const prevOpenSeqRef = useRef<number | undefined>(telemetry.overlay_open_seq);
 
-  // Honor auto_lock_on_close when Companion Phone is reopened via F11
+  useEffect(() => {
+    if (telemetry.lockscreen_wallpaper) {
+      setLocalLockSpec(telemetry.lockscreen_wallpaper);
+    }
+  }, [telemetry.lockscreen_wallpaper]);
+
+  useEffect(() => {
+    if (telemetry.homescreen_wallpaper) {
+      setLocalHomeSpec(telemetry.homescreen_wallpaper);
+    }
+  }, [telemetry.homescreen_wallpaper]);
+
+  // Honor auto_lock_on_close when Companion Phone is reopened
   useEffect(() => {
     const seq = telemetry.overlay_open_seq;
     if (seq !== undefined && prevOpenSeqRef.current !== undefined && seq !== prevOpenSeqRef.current) {
@@ -55,14 +95,16 @@ export const App: React.FC = () => {
     }
   };
 
-  // Theme wallpaper gradient
-  const themeGradients: Record<string, string> = {
-    ultramarine: 'linear-gradient(180deg, #1e3a8a 0%, #1e1b4b 40%, #020617 100%)',
-    midnight: 'linear-gradient(180deg, #1e293b 0%, #0f172a 40%, #000000 100%)',
-    cyberpunk: 'linear-gradient(180deg, #701a75 0%, #3b0764 40%, #020617 100%)',
-    executive: 'linear-gradient(180deg, #78350f 0%, #292524 40%, #000000 100%)',
-    sunset: 'linear-gradient(180deg, #881337 0%, #7c2d12 40%, #020617 100%)',
+  const handleSelectWallpaper = (target: 'both' | 'lock' | 'home', spec: string) => {
+    if (target === 'both' || target === 'lock') setLocalLockSpec(spec);
+    if (target === 'both' || target === 'home') setLocalHomeSpec(spec);
+    window.nismara?.setWallpaperSpec?.(target, spec);
   };
+
+  const activeWallpaperStyle =
+    screenState === 'lock'
+      ? resolveWallpaperStyle(localLockSpec, 'ultramarine')
+      : resolveWallpaperStyle(localHomeSpec, 'midnight');
 
   return (
     <div
@@ -71,7 +113,7 @@ export const App: React.FC = () => {
         height: 758,
         position: 'relative',
         overflow: 'hidden',
-        background: themeGradients[theme] || themeGradients.ultramarine,
+        ...activeWallpaperStyle,
       }}
     >
       {/* Screen Render Switcher (Base layer) */}
@@ -118,8 +160,10 @@ export const App: React.FC = () => {
             )}
             {activeApp === 'wallpapers' && (
               <WallpapersApp
-                currentTheme={theme}
-                onSelectTheme={setTheme}
+                telemetry={telemetry}
+                lockSpec={localLockSpec}
+                homeSpec={localHomeSpec}
+                onSelectWallpaper={handleSelectWallpaper}
                 frameColor={telemetry.phone_frame_color ?? 0}
                 onBack={() => setScreenState('home')}
               />

@@ -15,24 +15,206 @@
 
 #include "core/config_manager.hpp"
 #include "core/client_security.hpp"
+#include "core/logger.hpp"
 #include "core/profile_validator.hpp"
 #include "core/telemetry_state.hpp"
 #include "core/api_client.hpp"
+#include "hooks/wndproc_hook.hpp"
+#include "hooks/controller_hotkey.hpp"
 #include "ui/tablet_gui.hpp"
+#include "ui/texture_manager.hpp"
 
 #include "json.hpp"
+#include <algorithm>
+#include <cctype>
+#include <chrono>
 #include <cmath>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <vector>
 
 using namespace ultralight;
 
 namespace nismara::ui {
 
+namespace {
+
+bool IsAllowedWallpaperFilename(const std::string& name) {
+    if (name.empty() || name.size() > 160) return false;
+    if (name.find("..") != std::string::npos ||
+        name.find('/') != std::string::npos ||
+        name.find('\\') != std::string::npos ||
+        name.find(':') != std::string::npos) {
+        return false;
+    }
+    std::string lower = name;
+    std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    auto ends_with = [&](const char* suffix) {
+        const size_t slen = std::strlen(suffix);
+        return lower.size() > slen && lower.compare(lower.size() - slen, slen, suffix) == 0;
+    };
+    return ends_with(".png") || ends_with(".jpg") || ends_with(".jpeg") || ends_with(".webp");
+}
+
+std::string ExtractWallpaperFilenameFromUrlPath(const String& file_path) {
+    std::string p(file_path.utf8().data(), file_path.utf8().length());
+    // Strip optional query string (?v=...)
+    const auto q = p.find('?');
+    if (q != std::string::npos) {
+        p.erase(q);
+    }
+    while (!p.empty() && p.front() == '/') {
+        p.erase(0, 1);
+    }
+    constexpr const char* kPrefix = "wallpapers/";
+    if (p.rfind(kPrefix, 0) != 0) {
+        return {};
+    }
+    std::string fname = p.substr(std::strlen(kPrefix));
+    if (!IsAllowedWallpaperFilename(fname)) {
+        return {};
+    }
+    return fname;
+}
+
+class NismaraFileSystem final : public FileSystem {
+public:
+    explicit NismaraFileSystem(FileSystem* fallback) : fallback_(fallback) {}
+
+    bool FileExists(const String& file_path) override {
+        const std::string wp_name = ExtractWallpaperFilenameFromUrlPath(file_path);
+        if (!wp_name.empty()) {
+            std::error_code ec;
+            const auto full = core::ConfigManager::Instance().GetWallpapersDirectory() / wp_name;
+            return std::filesystem::exists(full, ec) && std::filesystem::is_regular_file(full, ec);
+        }
+        return fallback_ ? fallback_->FileExists(file_path) : false;
+    }
+
+    String GetFileMimeType(const String& file_path) override {
+        const std::string wp_name = ExtractWallpaperFilenameFromUrlPath(file_path);
+        if (!wp_name.empty()) {
+            std::string lower = wp_name;
+            std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) {
+                return static_cast<char>(std::tolower(c));
+            });
+            if (lower.size() > 4 && lower.compare(lower.size() - 4, 4, ".png") == 0) {
+                return String("image/png");
+            }
+            if (lower.size() > 5 && lower.compare(lower.size() - 5, 5, ".webp") == 0) {
+                return String("image/webp");
+            }
+            return String("image/jpeg");
+        }
+        return fallback_ ? fallback_->GetFileMimeType(file_path) : String("application/unknown");
+    }
+
+    String GetFileCharset(const String& file_path) override {
+        const std::string wp_name = ExtractWallpaperFilenameFromUrlPath(file_path);
+        if (!wp_name.empty()) {
+            return String("utf-8");
+        }
+        return fallback_ ? fallback_->GetFileCharset(file_path) : String("utf-8");
+    }
+
+    RefPtr<Buffer> OpenFile(const String& file_path) override {
+        const std::string wp_name = ExtractWallpaperFilenameFromUrlPath(file_path);
+        if (!wp_name.empty()) {
+            try {
+                const auto full = core::ConfigManager::Instance().GetWallpapersDirectory() / wp_name;
+                std::ifstream ifs(full, std::ios::in | std::ios::binary | std::ios::ate);
+                if (!ifs.is_open()) return nullptr;
+                const auto sz = ifs.tellg();
+                if (sz <= 0 || sz > 12 * 1024 * 1024) return nullptr;
+                ifs.seekg(0, std::ios::beg);
+                std::vector<char> data(static_cast<size_t>(sz));
+                if (!ifs.read(data.data(), sz)) return nullptr;
+                return Buffer::CreateFromCopy(data.data(), data.size());
+            } catch (...) {
+                return nullptr;
+            }
+        }
+        return fallback_ ? fallback_->OpenFile(file_path) : nullptr;
+    }
+
+private:
+    FileSystem* fallback_{nullptr};
+};
+
+std::vector<std::string> ListCustomWallpapersCached() {
+    static std::vector<std::string> cached;
+    static auto last_check = std::chrono::steady_clock::time_point{};
+    const auto now = std::chrono::steady_clock::now();
+    if (last_check.time_since_epoch().count() != 0 &&
+        std::chrono::duration<float>(now - last_check).count() < 1.5f) {
+        return cached;
+    }
+    last_check = now;
+
+    std::vector<std::pair<std::filesystem::file_time_type, std::string>> items;
+    std::error_code ec;
+    const auto dir = core::ConfigManager::Instance().GetWallpapersDirectory();
+    if (std::filesystem::exists(dir, ec) && std::filesystem::is_directory(dir, ec)) {
+        for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+            if (ec) break;
+            if (!entry.is_regular_file(ec)) continue;
+            const std::string name = entry.path().filename().string();
+            if (!IsAllowedWallpaperFilename(name)) continue;
+            const auto wt = entry.last_write_time(ec);
+            items.emplace_back(wt, name);
+        }
+    }
+    std::sort(items.begin(), items.end(), [](const auto& a, const auto& b) {
+        return a.first > b.first;
+    });
+    cached.clear();
+    cached.reserve(items.size());
+    for (const auto& it : items) {
+        cached.push_back(it.second);
+        if (cached.size() >= 24) break;
+    }
+    return cached;
+}
+
+std::string ReadClipboardTextUtf8() {
+    if (!OpenClipboard(nullptr)) {
+        return {};
+    }
+    std::string out;
+    HANDLE h_data = GetClipboardData(CF_UNICODETEXT);
+    if (h_data) {
+        const wchar_t* wstr = static_cast<const wchar_t*>(GlobalLock(h_data));
+        if (wstr) {
+            const int n = WideCharToMultiByte(CP_UTF8, 0, wstr, -1, nullptr, 0, nullptr, nullptr);
+            if (n > 1) {
+                out.resize(static_cast<size_t>(n - 1));
+                WideCharToMultiByte(CP_UTF8, 0, wstr, -1, out.data(), n, nullptr, nullptr);
+            }
+            GlobalUnlock(h_data);
+        }
+    }
+    CloseClipboard();
+    // Trim whitespace/newlines
+    const auto first = out.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) return {};
+    const auto last = out.find_last_not_of(" \t\r\n");
+    out = out.substr(first, last - first + 1);
+    if (out.size() > 2048) {
+        out.resize(2048);
+    }
+    return out;
+}
+
+} // namespace
+
 struct WebSurfaceBridge::Impl : public ViewListener, public LoadListener {
     RefPtr<Renderer> renderer;
     RefPtr<View> view;
     std::unique_ptr<js::API> api;
+    std::unique_ptr<NismaraFileSystem> custom_fs;
 
     ID3D11Texture2D* web_texture = nullptr;
     ID3D11ShaderResourceView* web_srv = nullptr;
@@ -92,6 +274,7 @@ struct WebSurfaceBridge::Impl : public ViewListener, public LoadListener {
             error_domain.utf8().data(),
             error_code);
         OutputDebugStringA(buf);
+        core::Logger::Instance().Error("UI", std::string("Ultralight load failed: ") + buf);
     }
 };
 
@@ -122,12 +305,14 @@ bool WebSurfaceBridge::Initialize() {
         std::error_code ec;
         if (!std::filesystem::exists(runtime_dir, ec)) {
             OutputDebugStringA("[WebSurfaceBridge] Companion runtime directory not found\n");
+            core::Logger::Instance().Warn("UI", "Companion runtime directory not found (" + runtime_dir.string() + "); falling back to Dear ImGui");
             return false;
         }
 
         const auto web_dir = core::ConfigManager::Instance().GetCompanionWebUIDirectory();
         if (!std::filesystem::exists(web_dir / "index.html", ec)) {
             OutputDebugStringA("[WebSurfaceBridge] Companion web-ui/index.html not found\n");
+            core::Logger::Instance().Warn("UI", "Companion web-ui/index.html not found (" + web_dir.string() + "); falling back to Dear ImGui");
             return false;
         }
 
@@ -144,6 +329,7 @@ bool WebSurfaceBridge::Initialize() {
             !std::filesystem::exists(ul_dll, ec) ||
             !std::filesystem::exists(icu_dat, ec)) {
             OutputDebugStringA("[WebSurfaceBridge] Missing Ultralight runtime DLLs or icudt67l.dat, safely falling back to native ImGui Phone OS\n");
+            core::Logger::Instance().Warn("UI", "Missing Ultralight DLLs or icudt67l.dat in " + runtime_dir.string() + "; falling back to Dear ImGui");
             return false;
         }
 
@@ -151,12 +337,21 @@ bool WebSurfaceBridge::Initialize() {
         SetDllDirectoryW(runtime_dir.c_str());
         AddDllDirectory(runtime_dir.c_str());
         HMODULE h_core = LoadLibraryW(core_dll.c_str());
+        const DWORD err_core = h_core ? 0 : GetLastError();
         HMODULE h_web = LoadLibraryW(web_dll.c_str());
+        const DWORD err_web = h_web ? 0 : GetLastError();
         HMODULE h_app = LoadLibraryW(app_dll.c_str());
+        const DWORD err_app = h_app ? 0 : GetLastError();
         HMODULE h_ul = LoadLibraryW(ul_dll.c_str());
+        const DWORD err_ul = h_ul ? 0 : GetLastError();
 
         if (!h_core || !h_web || !h_app || !h_ul) {
             OutputDebugStringA("[WebSurfaceBridge] Failed to load one or more Ultralight runtime DLLs, safely falling back to native ImGui Phone OS\n");
+            core::Logger::Instance().Error(
+                "UI",
+                "Failed to LoadLibraryW Ultralight DLLs (core=" + std::to_string(err_core) +
+                    ", web=" + std::to_string(err_web) + ", app=" + std::to_string(err_app) +
+                    ", ul=" + std::to_string(err_ul) + "); falling back to Dear ImGui");
             return false;
         }
 
@@ -195,12 +390,15 @@ bool WebSurfaceBridge::Initialize() {
         config.idle_gc_idle_time = 1.0;
         Platform::instance().set_config(config);
         Platform::instance().set_font_loader(GetPlatformFontLoader());
-        Platform::instance().set_file_system(GetPlatformFileSystem(String(impl_->web_dir_path.c_str())));
+        impl_->custom_fs = std::make_unique<NismaraFileSystem>(
+            GetPlatformFileSystem(String(impl_->web_dir_path.c_str())));
+        Platform::instance().set_file_system(impl_->custom_fs.get());
 
         // 4. Create Renderer
         impl_->renderer = Renderer::Create();
         if (!impl_->renderer) {
             OutputDebugStringA("[WebSurfaceBridge] Failed to create Ultralight Renderer\n");
+            core::Logger::Instance().Error("UI", "Ultralight Renderer::Create() returned null; falling back to Dear ImGui");
             return false;
         }
 
@@ -214,6 +412,7 @@ bool WebSurfaceBridge::Initialize() {
         impl_->view = impl_->renderer->CreateView(kScreenWidth, kScreenHeight, view_config, nullptr);
         if (!impl_->view) {
             OutputDebugStringA("[WebSurfaceBridge] Failed to create Ultralight View\n");
+            core::Logger::Instance().Error("UI", "Ultralight CreateView() returned null; falling back to Dear ImGui");
             return false;
         }
 
@@ -228,9 +427,16 @@ bool WebSurfaceBridge::Initialize() {
 
         impl_->is_initialized = true;
         OutputDebugStringA("[WebSurfaceBridge] Ultralight initialized successfully\n");
+        core::Logger::Instance().Info("UI", "Ultralight WebKit renderer initialized successfully (" + impl_->web_dir_path + ")");
         return true;
+    } catch (const std::exception& ex) {
+        OutputDebugStringA("[WebSurfaceBridge] Exception occurred during Ultralight initialization\n");
+        core::Logger::Instance().Error("UI", std::string("Exception during Ultralight initialization: ") + ex.what());
+        impl_->is_initialized = false;
+        return false;
     } catch (...) {
         OutputDebugStringA("[WebSurfaceBridge] Exception occurred during Ultralight initialization\n");
+        core::Logger::Instance().Error("UI", "Unknown exception during Ultralight initialization; falling back to Dear ImGui");
         impl_->is_initialized = false;
         return false;
     }
@@ -507,11 +713,15 @@ void WebSurfaceBridge::DispatchTelemetry() {
         j["job_market"] = snap.job_market;
         j["is_special_job"] = (snap.is_special_job || snap.active_job_is_special);
         j["active_job_db_id"] = snap.active_job_db_id;
+        j["active_client_job_uuid"] = snap.active_client_job_uuid;
+        j["is_offline_mode"] = snap.is_offline_mode;
+        j["pending_offline_jobs_count"] = snap.pending_offline_jobs_count;
         j["active_job_locked_price"] = snap.active_job_locked_price;
         j["active_job_sync_status"] = snap.active_job_sync_status;
         j["job_fuel_consumed_liters"] = snap.job_fuel_consumed_liters;
         j["job_max_speed_kmh"] = snap.job_max_speed_kmh;
         j["job_fines_count"] = static_cast<int32_t>(snap.job_fines.size());
+        j["job_incidents_count"] = static_cast<int32_t>(snap.job_incidents.size());
         j["job_accum_vehicle_damage"] = snap.job_accum_vehicle_damage;
         j["job_accum_trailer_damage"] = snap.job_accum_trailer_damage;
         j["job_accum_cargo_damage"] = snap.job_accum_cargo_damage;
@@ -663,11 +873,23 @@ void WebSurfaceBridge::DispatchTelemetry() {
         const auto cfg = core::ConfigManager::Instance().GetConfig();
         j["auto_lock_on_close"] = cfg.auto_lock_on_close;
         j["phone_frame_color"] = cfg.phone_frame_color;
+        j["lockscreen_wallpaper"] = cfg.lockscreen_wallpaper;
+        j["homescreen_wallpaper"] = cfg.homescreen_wallpaper;
+        j["custom_wallpapers"] = ListCustomWallpapersCached();
+        j["wallpaper_downloading"] = core::ApiClient::Instance().IsDownloadingWallpaper();
+        j["wallpaper_status_message"] = core::ApiClient::Instance().GetWallpaperDownloadStatus();
+        j["toggle_hotkey_vk"] = cfg.toggle_hotkey_vk;
+        j["toggle_hotkey_mod"] = cfg.toggle_hotkey_mod;
+        j["toggle_hotkey_label"] = core::ConfigManager::FormatHotkeyLabel(cfg.toggle_hotkey_vk, cfg.toggle_hotkey_mod);
+        j["toggle_controller_bind"] = cfg.toggle_controller_bind;
+        j["toggle_controller_label"] = cfg.toggle_controller_label;
+        j["keyboard_capture_active"] = hooks::WndProcHook::Instance().IsCapturingKeyboard();
+        j["controller_capture_active"] = hooks::ControllerHotkey::Instance().IsCapturing();
         j["driver_token"] = core::security::MaskTokenPreview(cfg.driver_token);
         j["has_driver_token"] = !cfg.driver_token.empty();
         j["api_base_url"] = "Nismara Official Cloud (Secured)";
 #ifndef NISMARA_VERSION
-#define NISMARA_VERSION "1.0.4-beta"
+#define NISMARA_VERSION "1.0.5-beta"
 #endif
         j["plugin_version"] = NISMARA_VERSION;
         j["os_version"] = std::string("Nismara OS v") + NISMARA_VERSION;
@@ -862,8 +1084,86 @@ void WebSurfaceBridge::RegisterNativeBindings() {
         }
     }, js::Param("colorIdx"));
 
-    // Event definition for telemetry streaming
+    impl_->api->Bind("setWallpaperSpec", [](std::string target, std::string spec) {
+        const bool apply_lock = (target == "both" || target == "lock");
+        const bool apply_home = (target == "both" || target == "home");
+        if (apply_lock) {
+            core::ConfigManager::Instance().SetLockscreenWallpaper(spec);
+        }
+        if (apply_home) {
+            core::ConfigManager::Instance().SetHomescreenWallpaper(spec);
+        }
+        core::ConfigManager::Instance().Save();
+        TextureManager::Instance().RequestReload();
+    }, js::Param("target"), js::Param("spec"));
+
+    impl_->api->Bind("downloadWallpaperUrl", [](std::string url, std::string target) {
+        const bool apply_lock = (target == "both" || target == "lock");
+        const bool apply_home = (target == "both" || target == "home");
+        core::ApiClient::Instance().DownloadWallpaperFromUrlAsync(url, apply_lock, apply_home);
+    }, js::Param("url"), js::Param("target"));
+
+    impl_->api->Bind("requestClipboardText", [this]() {
+        const std::string text = ReadClipboardTextUtf8();
+        if (impl_ && impl_->api) {
+            impl_->api->Emit("clipboard", text);
+        }
+    });
+
+    impl_->api->Bind("deleteCustomWallpaper", [](std::string filename) {
+        if (!IsAllowedWallpaperFilename(filename)) return;
+        std::error_code ec;
+        const auto full = core::ConfigManager::Instance().GetWallpapersDirectory() / filename;
+        std::filesystem::remove(full, ec);
+        const auto cfg = core::ConfigManager::Instance().GetConfig();
+        bool changed = false;
+        if (cfg.lockscreen_wallpaper == filename) {
+            core::ConfigManager::Instance().SetLockscreenWallpaper("preset:ultramarine");
+            changed = true;
+        }
+        if (cfg.homescreen_wallpaper == filename) {
+            core::ConfigManager::Instance().SetHomescreenWallpaper("preset:midnight");
+            changed = true;
+        }
+        if (changed) {
+            core::ConfigManager::Instance().Save();
+        }
+        TextureManager::Instance().RequestReload();
+    }, js::Param("filename"));
+
+    impl_->api->Bind("startKeyboardCapture", []() {
+        hooks::ControllerHotkey::Instance().CancelCapture();
+        hooks::WndProcHook::Instance().StartKeyboardCapture();
+    });
+
+    impl_->api->Bind("cancelKeyboardCapture", []() {
+        hooks::WndProcHook::Instance().CancelKeyboardCapture();
+    });
+
+    impl_->api->Bind("resetKeyboardHotkey", []() {
+        hooks::WndProcHook::Instance().CancelKeyboardCapture();
+        core::ConfigManager::Instance().SetToggleHotkey(VK_F11, 0);
+        core::ConfigManager::Instance().Save();
+    });
+
+    impl_->api->Bind("startControllerCapture", []() {
+        hooks::WndProcHook::Instance().CancelKeyboardCapture();
+        hooks::ControllerHotkey::Instance().StartCapture(6000);
+    });
+
+    impl_->api->Bind("cancelControllerCapture", []() {
+        hooks::ControllerHotkey::Instance().CancelCapture();
+    });
+
+    impl_->api->Bind("clearControllerBind", []() {
+        hooks::ControllerHotkey::Instance().CancelCapture();
+        core::ConfigManager::Instance().SetToggleControllerBind("", "");
+        core::ConfigManager::Instance().Save();
+    });
+
+    // Event definitions
     impl_->api->DefineEvent<std::string>("telemetry", js::Param("data"));
+    impl_->api->DefineEvent<std::string>("clipboard", js::Param("text"));
 
     // Attach to view
     (void)impl_->api->AttachTo(impl_->view.get());

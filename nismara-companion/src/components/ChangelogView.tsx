@@ -50,19 +50,19 @@ const PRODUCT_TABS: {
     id: "web",
     label: "Website Transport",
     notice:
-      "Pembaruan website diterapkan langsung secara otomatis di transport.nismara.web.id.",
+      "Pembaruan website aktif otomatis di transport.nismara.web.id.",
   },
   {
     id: "natasya",
     label: "Bot Natasya",
     notice:
-      "Pembaruan Bot Natasya (sebelumnya Silvia) aktif langsung di server Discord Nismara Transport.",
+      "Pembaruan Bot Natasya aktif langsung di server Discord Nismara Transport.",
   },
   {
     id: "tracker",
     label: "Nismara Companion",
     notice:
-      "Pembaruan aplikasi desktop Nismara Companion dan plugin telemetri in-game ETS2 / ATS.",
+      "Pembaruan aplikasi Nismara Companion dan pelacak dalam game ETS2 / ATS.",
   },
 ];
 
@@ -216,9 +216,9 @@ export default function ChangelogView({
 
   const handleCopyMarkdown = async () => {
     try {
-      const lines: string[] = [`# Catatan Perubahan — ${activeMeta.label}`, ""];
+      const lines: string[] = [`# Catatan Perubahan: ${activeMeta.label}`, ""];
       for (const e of entries) {
-        lines.push(`## v${e.version} — ${e.title} (${formatDateWIB(e.releaseDate)})`);
+        lines.push(`## v${e.version} - ${e.title} (${formatDateWIB(e.releaseDate)})`);
         if (e.summary) lines.push(e.summary);
         lines.push("");
         for (const sec of ["added", "improved", "fixed"] as SectionKey[]) {
@@ -256,8 +256,7 @@ export default function ChangelogView({
                   <span>Catatan Perubahan</span>
                 </h2>
                 <p className="text-xs text-slate-400 mt-1.5 leading-relaxed max-w-xl">
-                  Lacak fitur baru, peningkatan, dan perbaikan di seluruh layanan Nismara Transport:
-                  Website Transport, Bot Natasya, dan Nismara Companion.
+                  Lihat fitur baru, peningkatan, dan perbaikan di Website Transport, Bot Natasya, dan Nismara Companion.
                 </p>
               </div>
 
@@ -276,7 +275,7 @@ export default function ChangelogView({
                     ) : (
                       <>
                         <Copy className="w-3.5 h-3.5" />
-                        <span>Salin MD</span>
+                        <span>Salin Catatan</span>
                       </>
                     )}
                   </button>
@@ -289,7 +288,7 @@ export default function ChangelogView({
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-900 border border-slate-700/80 hover:border-sky-500/50 text-xs font-semibold text-slate-200 hover:text-sky-300 transition-all cursor-pointer disabled:opacity-50"
                 >
                   <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} />
-                  <span>Refresh</span>
+                  <span>Segarkan</span>
                 </button>
               </div>
             </div>
@@ -349,12 +348,12 @@ export default function ChangelogView({
                   {isAllExpanded ? (
                     <>
                       <ChevronsDownUp className="w-3.5 h-3.5" />
-                      <span>Ciutkan semua</span>
+                      <span>Tutup semua</span>
                     </>
                   ) : (
                     <>
                       <ChevronsUpDown className="w-3.5 h-3.5" />
-                      <span>Luaskan semua</span>
+                      <span>Buka semua</span>
                     </>
                   )}
                 </button>
@@ -381,7 +380,7 @@ export default function ChangelogView({
                   Belum ada catatan perubahan untuk {activeMeta.label}
                 </p>
                 <p className="text-xs text-slate-400 max-w-md mx-auto">
-                  Rilis terbaru yang diterbitkan di koleksi changelogs akan otomatis muncul di sini.
+                  Catatan pembaruan terbaru akan muncul otomatis di sini.
                 </p>
               </div>
             ) : (

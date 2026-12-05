@@ -2556,9 +2556,10 @@ void TabletGui::RenderAppDispatch(const nismara::core::TelemetrySnapshot& snap) 
                     ImGui::Spacing();
                     ImGui::TextColored(ImVec4(0.98f, 0.82f, 0.15f, 1.0f), "★ HARDCORE POINTS:        +%.1f HP", snap.last_receipt_hardcore_points);
                     std::string stars_display;
-                    for (int i = 0; i < snap.last_receipt_stars_total; ++i) stars_display += "★ ";
-                    for (int i = snap.last_receipt_stars_total; i < 5; ++i) stars_display += "☆ ";
-                    ImGui::TextColored(ImVec4(0.98f, 0.82f, 0.15f, 1.0f), "Delivery Rating:          %s (%d/5)", stars_display.c_str(), snap.last_receipt_stars_total);
+                    const int filled_stars = static_cast<int>(std::floor(snap.last_receipt_stars_total + 0.25f));
+                    for (int i = 0; i < filled_stars && i < 5; ++i) stars_display += "* ";
+                    for (int i = filled_stars; i < 5; ++i) stars_display += "- ";
+                    ImGui::TextColored(ImVec4(0.98f, 0.82f, 0.15f, 1.0f), "Delivery Rating:          %s (%.2f/5)", stars_display.c_str(), snap.last_receipt_stars_total);
                 } else if (!snap.last_receipt_disqualify_reason.empty()) {
                     ImGui::TextDisabled("Hardcore: Diskualifikasi (%s)", snap.last_receipt_disqualify_reason.c_str());
                 }
@@ -3628,7 +3629,7 @@ void TabletGui::RenderAppSettings(
         ImGui::PopFont();
         ImGui::Separator();
         ImGui::Spacing();
-        ImGui::TextDisabled("Versi Plugin: v1.0.4-beta (x64 Release)");
+        ImGui::TextDisabled("Versi Plugin: v1.0.5-beta (x64 Release)");
         ImGui::TextDisabled("Engine: SCS Telemetry SDK v1.17");
         ImGui::TextDisabled("Graphics: DirectX 11 Hook (MinHook)");
     }

@@ -96,14 +96,14 @@ export const NismaraIdApp: React.FC<Props> = ({ telemetry, onBack, onOpenSetting
             padding: '4px 0',
           }}
         >
-          ‹ Home
+          ‹ Beranda
         </button>
         <span style={{ fontSize: 13.5, fontWeight: 700, color: '#ffffff', letterSpacing: '-0.01em' }}>
           Nismara ID
         </span>
         <button
           onClick={() => window.nismara?.syncAccount?.()}
-          title="Sinkronkan Profil & Saldo"
+          title="Perbarui Profil & Saldo"
           style={{
             display: 'flex',
             alignItems: 'center',
@@ -152,7 +152,7 @@ export const NismaraIdApp: React.FC<Props> = ({ telemetry, onBack, onOpenSetting
             </div>
             <p style={{ fontSize: 11.5, color: '#cbd5e1', lineHeight: 1.45 }}>
               {telemetry.account_status_message ||
-                'Akun driver belum disinkronkan. Pastikan Driver Token sudah terpasang pada pengaturan.'}
+                'Akun kamu belum terhubung. Buka Nismara Companion dan login dengan Discord untuk menyambungkan akun.'}
             </p>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 4 }}>
               <button
@@ -169,7 +169,7 @@ export const NismaraIdApp: React.FC<Props> = ({ telemetry, onBack, onOpenSetting
                   cursor: 'pointer',
                 }}
               >
-                Sinkronkan Sekarang
+                Perbarui Sekarang
               </button>
               {onOpenSettings && (
                 <button
@@ -186,7 +186,7 @@ export const NismaraIdApp: React.FC<Props> = ({ telemetry, onBack, onOpenSetting
                     cursor: 'pointer',
                   }}
                 >
-                  Buka Pengaturan Token
+                  Buka Pengaturan
                 </button>
               )}
             </div>
@@ -221,7 +221,7 @@ export const NismaraIdApp: React.FC<Props> = ({ telemetry, onBack, onOpenSetting
                       textTransform: 'uppercase',
                     }}
                   >
-                    Nismara Digital Driver Pass
+                    Kartu Driver Nismara
                   </span>
                 </div>
                 <span
@@ -235,7 +235,7 @@ export const NismaraIdApp: React.FC<Props> = ({ telemetry, onBack, onOpenSetting
                     color: '#fde68a',
                   }}
                 >
-                  VERIFIED
+                  TERVERIFIKASI
                 </span>
               </div>
 
@@ -352,7 +352,7 @@ export const NismaraIdApp: React.FC<Props> = ({ telemetry, onBack, onOpenSetting
                   </div>
                 </div>
                 <div>
-                  <div style={{ fontSize: 9.5, color: '#cbd5e1', fontWeight: 600 }}>STEAMID64</div>
+                  <div style={{ fontSize: 9.5, color: '#cbd5e1', fontWeight: 600 }}>STEAM ID</div>
                   <div
                     className="tabular-nums"
                     style={{
@@ -366,7 +366,7 @@ export const NismaraIdApp: React.FC<Props> = ({ telemetry, onBack, onOpenSetting
                       whiteSpace: 'nowrap',
                     }}
                   >
-                    {telemetry.steam_id || 'Not linked'}
+                    {telemetry.steam_id || 'Belum terhubung'}
                   </div>
                 </div>
               </div>
@@ -422,7 +422,7 @@ export const NismaraIdApp: React.FC<Props> = ({ telemetry, onBack, onOpenSetting
                       letterSpacing: '0.05em',
                     }}
                   >
-                    NISMARA CASH & EXP CARD
+                    SALDO & PENGALAMAN
                   </span>
                 </div>
                 <button
@@ -438,7 +438,7 @@ export const NismaraIdApp: React.FC<Props> = ({ telemetry, onBack, onOpenSetting
                     cursor: 'pointer',
                   }}
                 >
-                  Sinkronkan Saldo
+                  Perbarui
                 </button>
               </div>
 
@@ -542,7 +542,7 @@ export const NismaraIdApp: React.FC<Props> = ({ telemetry, onBack, onOpenSetting
                     color: penaltyBadgeStyle.text,
                   }}
                 >
-                  {penaltyPts} / 50 pts ({penaltyStatusLabel})
+                  {penaltyPts} / 50 poin ({penaltyStatusLabel})
                 </span>
               </div>
             </div>
@@ -577,7 +577,7 @@ export const NismaraIdApp: React.FC<Props> = ({ telemetry, onBack, onOpenSetting
                     letterSpacing: '0.05em',
                   }}
                 >
-                  STATUS PERKS & PROTEKSI
+                  KEUNTUNGAN & PROTEKSI
                 </span>
               </div>
 
@@ -619,14 +619,14 @@ export const NismaraIdApp: React.FC<Props> = ({ telemetry, onBack, onOpenSetting
                     color: telemetry.insurance_active ? '#34d399' : '#f87171',
                   }}
                 >
-                  {telemetry.insurance_active ? 'TERLINDUNGI' : 'KADALUARSA'}
+                  {telemetry.insurance_active ? 'TERLINDUNGI' : 'TIDAK AKTIF'}
                 </span>
               </div>
 
               {/* Row 3: NC Voucher Booster */}
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                 <span style={{ fontSize: 11.5, color: 'var(--text-secondary)', fontWeight: 500 }}>
-                  NC Voucher Booster
+                  Voucher Bonus NC
                 </span>
                 {telemetry.nc_boost_active ? (
                   <span

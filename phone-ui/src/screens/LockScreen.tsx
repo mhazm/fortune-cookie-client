@@ -8,14 +8,14 @@ interface Props {
 }
 
 export const LockScreen: React.FC<Props> = ({ telemetry, onUnlock }) => {
-  const [time, setTime] = useState({ hours: '12', minutes: '00', date: 'Sunday, November 8' });
+  const [time, setTime] = useState({ hours: '12', minutes: '00', date: 'Minggu, 8 November' });
 
   useEffect(() => {
     const update = () => {
       const now = new Date();
       const hours = String(now.getHours()).padStart(2, '0');
       const minutes = String(now.getMinutes()).padStart(2, '0');
-      const date = now.toLocaleDateString('en-US', {
+      const date = now.toLocaleDateString('id-ID', {
         weekday: 'long',
         month: 'long',
         day: 'numeric',
@@ -114,7 +114,7 @@ export const LockScreen: React.FC<Props> = ({ telemetry, onUnlock }) => {
           <span>
             {telemetry.driver_name
               ? `${telemetry.driver_name}  |  Lv.${telemetry.level || 1}`
-              : `${telemetry.os_version || 'Nismara OS v1.0.4-beta'}  |  Tap to Unlock`}
+              : `${(telemetry.os_version || 'Nismara OS').replace(/-beta/gi, '')}  |  Ketuk untuk buka`}
           </span>
         </div>
       </div>
@@ -139,15 +139,15 @@ export const LockScreen: React.FC<Props> = ({ telemetry, onUnlock }) => {
             }}
           >
             <div style={{ fontSize: 11, fontWeight: 700, color: '#38bdf8', letterSpacing: '0.04em' }}>
-              TRUCK STATUS
+              STATUS KENDARAAN
             </div>
             <div style={{ fontSize: 14, fontWeight: 700, color: '#ffffff', lineHeight: 1.1 }}>
-              {Math.round(telemetry.speed || 0)} km/h | {fuelPct}% Fuel
+              {Math.round(telemetry.speed || 0)} km/h | BBM {fuelPct}%
             </div>
             <div style={{ fontSize: 11, color: '#a5b4cd', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
               {hasMatchedFleet
-                ? `${telemetry.fleet_number}  |  ${telemetry.engine_enabled ? 'Online' : 'Standby'}`
-                : (telemetry.engine_enabled ? 'Engine Online' : 'Engine Standby')}
+                ? `${telemetry.fleet_number}  |  ${telemetry.engine_enabled ? 'Mesin Nyala' : 'Mesin Mati'}`
+                : (telemetry.engine_enabled ? 'Mesin Nyala' : 'Mesin Mati')}
             </div>
           </div>
 
@@ -167,13 +167,13 @@ export const LockScreen: React.FC<Props> = ({ telemetry, onUnlock }) => {
             }}
           >
             <div style={{ fontSize: 11, fontWeight: 700, color: '#facc15', letterSpacing: '0.04em' }}>
-              NISMARA WALLET
+              DOMPET NISMARA
             </div>
             <div style={{ fontSize: 14, fontWeight: 700, color: '#ffffff', lineHeight: 1.1 }}>
               {Math.round(telemetry.total_nc || 0).toLocaleString('id-ID')} NC
             </div>
             <div style={{ fontSize: 11, color: '#a5b4cd' }}>
-              {telemetry.nismara_plus_active ? 'Nismara+ Active' : 'Standard Driver'}
+              {telemetry.nismara_plus_active ? 'Nismara+ Aktif' : 'Driver Reguler'}
             </div>
           </div>
         </div>
@@ -194,7 +194,7 @@ export const LockScreen: React.FC<Props> = ({ telemetry, onUnlock }) => {
           }}
         >
           <div style={{ fontSize: 11, fontWeight: 700, color: '#34d399', letterSpacing: '0.04em' }}>
-            SERVER STATUS
+            STATUS SERVER
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
             <div
@@ -209,7 +209,7 @@ export const LockScreen: React.FC<Props> = ({ telemetry, onUnlock }) => {
               }}
             />
             <span style={{ fontSize: 14, fontWeight: 700, color: '#ffffff' }}>
-              {telemetry.sdk_active !== false ? 'Connected' : 'Standby'}
+              {telemetry.sdk_active !== false ? 'Terhubung' : 'Menunggu Game'}
             </span>
           </div>
           <div
@@ -219,7 +219,7 @@ export const LockScreen: React.FC<Props> = ({ telemetry, onUnlock }) => {
               color: getServerModeColor(telemetry.server_mode || 'Singleplayer'),
             }}
           >
-            Playing {telemetry.server_mode || 'Singleplayer'}
+            Mode {telemetry.server_mode || 'Singleplayer'}
           </div>
         </div>
 
@@ -241,27 +241,31 @@ export const LockScreen: React.FC<Props> = ({ telemetry, onUnlock }) => {
           {telemetry.job_active ? (
             <>
               <div style={{ fontSize: 11, fontWeight: 700, color: '#34d399', letterSpacing: '0.04em' }}>
-                {telemetry.job_category === 'coach' ? 'ACTIVE COACH SERVICE' : 'ACTIVE JOB CONTRACT'}
+                {telemetry.job_category === 'coach'
+                  ? 'LAYANAN BUS AKTIF'
+                  : telemetry.job_category === 'car'
+                  ? 'ROAD TRIP AKTIF'
+                  : 'PENGIRIMAN AKTIF'}
               </div>
               <div style={{ fontSize: 14, fontWeight: 700, color: '#ffffff', lineHeight: 1.2 }}>
-                {telemetry.city_src || 'Origin'} &rarr; {telemetry.city_dst || 'Destination'}
+                {telemetry.city_src || 'Asal'} &rarr; {telemetry.city_dst || 'Tujuan'}
               </div>
               <div style={{ fontSize: 11.5, color: '#b4c3dc' }}>
                 {telemetry.job_category === 'coach'
-                  ? `Halte ${Math.min((telemetry.coach_current_stage || 0) + 1, telemetry.coach_stages_count || 1)}/${telemetry.coach_stages_count || 1}  |  ${Math.round(telemetry.coach_satisfaction ?? 100)}% Satisfaction`
-                  : `${telemetry.cargo || 'Cargo'}  |  ${(telemetry.nav_distance_km || 0).toFixed(1)} km remaining`}
+                  ? `Halte ${Math.min((telemetry.coach_current_stage || 0) + 1, telemetry.coach_stages_count || 1)}/${telemetry.coach_stages_count || 1}  |  Kepuasan ${Math.round(telemetry.coach_satisfaction ?? 100)}%`
+                  : `${telemetry.cargo || 'Muatan'}  |  Sisa ${(telemetry.nav_distance_km || 0).toFixed(1)} km`}
               </div>
             </>
           ) : (
             <>
               <div style={{ fontSize: 11, fontWeight: 700, color: '#38bdf8', letterSpacing: '0.04em' }}>
-                NISMARA LOGISTICS OS
+                NISMARA OS
               </div>
               <div style={{ fontSize: 14, fontWeight: 700, color: '#ffffff' }}>
-                No Active Cargo Contract
+                Belum Ada Pengiriman
               </div>
               <div style={{ fontSize: 11.5, color: '#b4c3dc' }}>
-                Accept a freight job in-game to start tracking.
+                Ambil pekerjaan di game untuk mulai mencatat perjalanan.
               </div>
             </>
           )}
@@ -281,7 +285,7 @@ export const LockScreen: React.FC<Props> = ({ telemetry, onUnlock }) => {
         >
           <ChevronUp size={16} />
           <span style={{ fontSize: 11, fontWeight: 500, letterSpacing: '0.02em', marginTop: -2 }}>
-            Swipe up or click to unlock
+            Geser ke atas atau klik untuk buka
           </span>
         </div>
 

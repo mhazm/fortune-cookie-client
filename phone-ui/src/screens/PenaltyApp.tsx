@@ -40,15 +40,15 @@ export const PenaltyApp: React.FC<Props> = ({ telemetry, onBack }) => {
   let statusColor = '#34d399';
   let statusBg = 'rgba(52, 211, 153, 0.16)';
   if (currentPts >= 50) {
-    statusText = 'Penalty 3 (Kritis)';
+    statusText = 'Tingkat 3 (Kritis)';
     statusColor = '#f87171';
     statusBg = 'rgba(248, 113, 113, 0.18)';
   } else if (currentPts >= 25) {
-    statusText = 'Penalty 2 (Peringatan Keras)';
+    statusText = 'Tingkat 2 (Peringatan Keras)';
     statusColor = '#fb923c';
     statusBg = 'rgba(251, 146, 60, 0.18)';
   } else if (currentPts >= 10) {
-    statusText = 'Penalty 1 (Peringatan)';
+    statusText = 'Tingkat 1 (Peringatan)';
     statusColor = '#fbbf24';
     statusBg = 'rgba(251, 191, 36, 0.18)';
   }
@@ -94,14 +94,14 @@ export const PenaltyApp: React.FC<Props> = ({ telemetry, onBack }) => {
             padding: '4px 0',
           }}
         >
-          ‹ Home
+          ‹ Beranda
         </button>
         <span style={{ fontSize: 13.5, fontWeight: 700, color: '#ffffff', letterSpacing: '-0.01em' }}>
-          Penalty Points
+          Penalti
         </span>
         <button
           onClick={() => window.nismara?.syncAccount?.()}
-          title="Sinkronkan Poin & Tiket"
+          title="Perbarui Poin & Tiket"
           style={{
             display: 'flex',
             alignItems: 'center',
@@ -153,7 +153,7 @@ export const PenaltyApp: React.FC<Props> = ({ telemetry, onBack }) => {
                   letterSpacing: '0.05em',
                 }}
               >
-                STATUS POIN PENALTI DRIVER
+                STATUS POIN PENALTI
               </span>
             </div>
             <span
@@ -206,7 +206,7 @@ export const PenaltyApp: React.FC<Props> = ({ telemetry, onBack }) => {
               />
             </div>
             <div style={{ fontSize: 10.5, color: 'var(--text-muted)', marginTop: 5 }}>
-              Tingkat Akumulasi Pelanggaran (Ideal: 0 Poin)
+              Batas maksimal 50 poin (ideal: 0 poin)
             </div>
           </div>
         </div>
@@ -306,7 +306,7 @@ export const PenaltyApp: React.FC<Props> = ({ telemetry, onBack }) => {
             >
               <Coins size={14} color="#fbbf24" />
               <span style={{ fontSize: 10.5, fontWeight: 800, color: '#fbbf24', letterSpacing: '0.05em' }}>
-                1. TEBUS MENGGUNAKAN NC
+                TEBUS DENGAN NC
               </span>
             </div>
 
@@ -467,8 +467,8 @@ export const PenaltyApp: React.FC<Props> = ({ telemetry, onBack }) => {
                 }}
               >
                 {currentPts === 0
-                  ? 'Poin penalti Anda sudah 0 (Aman).'
-                  : 'Saldo NC Anda tidak mencukupi.'}
+                  ? 'Poin penalti kamu sudah 0 (aman).'
+                  : 'Saldo NC kamu tidak mencukupi.'}
               </div>
             )}
           </div>
@@ -498,19 +498,19 @@ export const PenaltyApp: React.FC<Props> = ({ telemetry, onBack }) => {
             >
               <Ticket size={14} color="#38bdf8" />
               <span style={{ fontSize: 10.5, fontWeight: 800, color: '#38bdf8', letterSpacing: '0.05em' }}>
-                2. GUNAKAN TIKET GARASI (SAFEBOX)
+                GUNAKAN TIKET GARASI
               </span>
             </div>
 
             <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11.5 }}>
-                <span style={{ color: 'var(--text-secondary)' }}>Tiket Safebox:</span>
+                <span style={{ color: 'var(--text-secondary)' }}>Stok Tiket:</span>
                 <span className="tabular-nums" style={{ fontWeight: 800, color: '#38bdf8' }}>
                   {safeboxAvail.toLocaleString('id-ID')} / {safeboxCap.toLocaleString('id-ID')} Tiket
                 </span>
               </div>
               <div style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
-                1 Tiket Safebox = Menghapus 1 Poin Penalti tanpa biaya NC.
+                1 tiket menghapus 1 poin penalti tanpa biaya NC.
               </div>
             </div>
 
@@ -620,8 +620,8 @@ export const PenaltyApp: React.FC<Props> = ({ telemetry, onBack }) => {
                 }}
               >
                 {currentPts === 0
-                  ? 'Poin penalti Anda sudah 0 (Aman).'
-                  : 'Tiket di Safebox tidak mencukupi.'}
+                  ? 'Poin penalti kamu sudah 0 (aman).'
+                  : 'Stok tiket garasi kamu tidak mencukupi.'}
               </div>
             )}
           </div>
@@ -651,30 +651,30 @@ export const PenaltyApp: React.FC<Props> = ({ telemetry, onBack }) => {
             >
               <BookOpen size={14} color="#c084fc" />
               <span style={{ fontSize: 10.5, fontWeight: 800, color: '#c084fc', letterSpacing: '0.05em' }}>
-                ATURAN & TINGKAT SANKSI VTC
+                ATURAN & SANKSI
               </span>
             </div>
 
             {[
               {
-                range: '[0 - 9 Poin] Status Aman',
+                range: '0 - 9 Poin (Aman)',
                 color: '#34d399',
-                desc: 'Driver aktif normal, bebas klaim seluruh reward event & gaji penuh.',
+                desc: 'Status normal. Gaji penuh dan semua bonus event bisa diklaim.',
               },
               {
-                range: '[10 - 24 Poin] Penalty 1 (Peringatan)',
+                range: '10 - 24 Poin (Tingkat 1)',
                 color: '#fbbf24',
-                desc: 'Peringatan resmi. Pembatasan klaim reward bonus berkala.',
+                desc: 'Peringatan resmi. Pembatasan klaim bonus berkala.',
               },
               {
-                range: '[25 - 49 Poin] Penalty 2 (Peringatan Keras)',
+                range: '25 - 49 Poin (Tingkat 2)',
                 color: '#fb923c',
-                desc: 'Suspensi sementara dari keikutsertaan convoy resmi VTC.',
+                desc: 'Sementara tidak diperbolehkan ikut konvoi resmi.',
               },
               {
-                range: '[>= 50 Poin] Penalty 3 (Kritis)',
+                range: '50+ Poin (Tingkat 3)',
                 color: '#f87171',
-                desc: 'Sanksi nonaktif / pemecatan dari keanggotaan Nismara Transport.',
+                desc: 'Keanggotaan di Nismara Transport dapat dinonaktifkan.',
               },
             ].map((rule) => (
               <div

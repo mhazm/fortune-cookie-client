@@ -16,6 +16,7 @@
 namespace nismara::core {
 
 struct JobStartRequest {
+    std::string client_job_uuid{};     // Local-first UUID v4 for idempotent sync
     std::string game_id{"1"};          // "1" = ETS2, "2" = ATS
     std::string game_mode{"sp"};       // "sp", "truckersmp", "haulmp"
     std::string market_type{"Freight Market"};
@@ -221,6 +222,12 @@ public:
     void PostJobCancelAsync(const JobCancelRequest& req);
 
     /**
+     * @brief Drains all `.nsmjob` files in `pending_jobs/` FIFO to POST /api/tracker/jobs/sync-offline
+     *        under cross-process mutex `Global\NismaraOutboxSyncLock`.
+     */
+    void FlushPendingOutboxAsync();
+
+    /**
      * @brief Redeems/pays penalty points using Nismara Cash (NC) via POST /api/tracker/points/pay.
      */
     void PayPenaltyPointsAsync(int32_t points_to_pay);
@@ -270,6 +277,7 @@ private:
 
     void ExecuteSyncWorker(std::string base_url, std::string token, std::string steam_id, std::string game_id);
     void ExecuteJobPostWorker(std::string endpoint, std::string json_body, std::string event_kind);
+    void ExecuteOutboxFlushWorker();
     void ExecuteJobCheckpointWorker(std::string endpoint, std::string json_body);
     void ExecuteLiveTelemetryWorker(std::string endpoint, std::string json_body);
     void ExecutePointsWorker(std::string endpoint, std::string json_body, std::string action_type);
@@ -295,6 +303,7 @@ private:
     std::string wallpaper_status_{};
     std::atomic<bool> is_syncing_{false};
     std::atomic<bool> is_checkpointing_{false};
+    std::atomic<bool> is_flushing_outbox_{false};
     std::atomic<bool> is_posting_live_{false};
     std::atomic<bool> is_downloading_wallpaper_{false};
     std::atomic<bool> shutting_down_{false};

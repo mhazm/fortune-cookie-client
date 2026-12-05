@@ -287,7 +287,7 @@ void DiscordRpc::UpdateActivity() {
         }
     } else {
         details = "In Menu • " + game_full;
-        state = "Nismara Transport VTC";
+        state = "Nismara Transport";
     }
 
     nlohmann::json buttons = nlohmann::json::array();
@@ -304,13 +304,13 @@ void DiscordRpc::UpdateActivity() {
 
     nlohmann::json activity = {
         {"details", NormalizeDiscordField(details, "Driving in " + game_short)},
-        {"state", NormalizeDiscordField(state, "Nismara Transport VTC")},
+        {"state", NormalizeDiscordField(state, "Nismara Transport")},
         {"timestamps", {
             {"start", start_ts}
         }},
         {"assets", {
             {"large_image", "nismara_logo"},
-            {"large_text", "Nismara Transport VTC"},
+            {"large_text", "Nismara Transport"},
             {"small_image", small_image},
             {"small_text", small_text}
         }},

@@ -1,4 +1,5 @@
 #include "core/telemetry_state.hpp"
+#include "core/logger.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -181,6 +182,16 @@ void TelemetryState::MatchActiveFleet() {
 
     acc.active_fleet_index = best_idx;
     acc.active_fleet_match_reason = best_reason;
+
+    const std::string match_key = snap.game_id + "|" + snap.truck_in_game_id + "|" + best_reason;
+    static std::string last_logged_match;
+    if (match_key != last_logged_match) {
+        last_logged_match = match_key;
+        Logger::Instance().Info(
+            "FLEET",
+            "Vehicle '" + snap.truck_in_game_id + "' (" + snap.truck_brand + " " + snap.truck_name +
+                ", game=" + snap.game_id + ") -> " + best_reason);
+    }
 }
 
 void TelemetryState::Reset() {

@@ -41,26 +41,26 @@ export const HomeScreen: React.FC<Props> = ({ telemetry, onOpenApp, onLock }) =>
       ? (telemetry.truck_brand && !telemetry.truck_name.toLowerCase().includes(telemetry.truck_brand.toLowerCase())
           ? `${telemetry.truck_brand} ${telemetry.truck_name}`
           : telemetry.truck_name)
-      : (telemetry.truck_brand ? `${telemetry.truck_brand} Truck` : '');
+      : (telemetry.truck_brand ? `Truk ${telemetry.truck_brand}` : '');
 
   const truckLabel = hasMatchedFleet
-    ? `[${telemetry.fleet_number}] ${baseTruck || 'In-Game Truck'}`
-    : (baseTruck ? `[UNREGISTERED] ${baseTruck}` : 'Standby / Cab Free Roam');
+    ? `[${telemetry.fleet_number}] ${baseTruck || 'Truk Aktif'}`
+    : (baseTruck ? `[SEWA] ${baseTruck}` : 'Siaga / Jalan Bebas');
 
-  // 8 Grid Apps matching tablet_gui.cpp:1634-1643
+  // 8 Grid Apps
   const gridApps = [
     {
       id: 'telemetry' as PhoneAppId,
-      name: 'Telemetry',
+      name: 'Dasbor',
       icon: Gauge,
       gradient: 'linear-gradient(135deg, #38bdf8 0%, #0284c7 100%)',
     },
     {
       id: 'dispatch' as PhoneAppId,
-      name: 'Job',
+      name: 'Tugas',
       icon: ClipboardList,
       gradient: 'linear-gradient(135deg, #fbbf24 0%, #d97706 100%)',
-      badge: telemetry.job_active ? 'JOB' : undefined,
+      badge: telemetry.job_active ? 'AKTIF' : undefined,
       badgeBg: '#f59e0b',
     },
     {
@@ -71,13 +71,13 @@ export const HomeScreen: React.FC<Props> = ({ telemetry, onOpenApp, onLock }) =>
     },
     {
       id: 'garage' as PhoneAppId,
-      name: 'Garage',
+      name: 'Garasi',
       icon: Warehouse,
       gradient: 'linear-gradient(135deg, #34d399 0%, #059669 100%)',
     },
     {
       id: 'penalty' as PhoneAppId,
-      name: 'Penalty',
+      name: 'Penalti',
       icon: ShieldAlert,
       gradient: 'linear-gradient(135deg, #ef4444 0%, #b91c1c 100%)',
       badge: telemetry.penalty_points > 0 ? `${telemetry.penalty_points}` : undefined,
@@ -85,36 +85,36 @@ export const HomeScreen: React.FC<Props> = ({ telemetry, onOpenApp, onLock }) =>
     },
     {
       id: 'wallpapers' as PhoneAppId,
-      name: 'Wallpapers',
+      name: 'Tema',
       icon: ImageIcon,
       gradient: 'linear-gradient(135deg, #e879f9 0%, #9333ea 100%)',
     },
     {
       id: 'settings' as PhoneAppId,
-      name: 'Settings',
+      name: 'Pengaturan',
       icon: Settings,
       gradient: 'linear-gradient(135deg, #94a3b8 0%, #475569 100%)',
     },
     {
       id: 'lock' as any,
-      name: 'Lock',
+      name: 'Kunci',
       icon: Lock,
       gradient: 'linear-gradient(135deg, #4b5563 0%, #1f2937 100%)',
       isLock: true,
     },
   ];
 
-  // 4 Dock Apps matching tablet_gui.cpp:1723-1728
+  // 4 Dock Apps
   const dockApps = [
     {
       id: 'telemetry' as PhoneAppId,
-      name: 'Telemetry',
+      name: 'Dasbor',
       icon: Gauge,
       gradient: 'linear-gradient(135deg, #38bdf8 0%, #0284c7 100%)',
     },
     {
       id: 'dispatch' as PhoneAppId,
-      name: 'Job',
+      name: 'Tugas',
       icon: ClipboardList,
       gradient: 'linear-gradient(135deg, #fbbf24 0%, #d97706 100%)',
     },
@@ -126,7 +126,7 @@ export const HomeScreen: React.FC<Props> = ({ telemetry, onOpenApp, onLock }) =>
     },
     {
       id: 'settings' as PhoneAppId,
-      name: 'Settings',
+      name: 'Pengaturan',
       icon: Settings,
       gradient: 'linear-gradient(135deg, #94a3b8 0%, #475569 100%)',
     },
@@ -150,7 +150,7 @@ export const HomeScreen: React.FC<Props> = ({ telemetry, onOpenApp, onLock }) =>
     >
       {/* 1. Top Section: Smart Widget & App Grid */}
       <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
-        {/* Top iOS 18 Smart Widget (tablet_gui.cpp:1546-1623) */}
+        {/* Top Companion Phone Smart Widget */}
         <div
           onClick={() => onOpenApp('nismara_id')}
           style={{
@@ -210,7 +210,7 @@ export const HomeScreen: React.FC<Props> = ({ telemetry, onOpenApp, onLock }) =>
               >
                 {telemetry.driver_name
                   ? `${telemetry.driver_name} (${telemetry.rank || 'Driver'})`
-                  : 'Nismara Driver Unit'}
+                  : 'Driver Nismara'}
               </span>
             </div>
             <div
@@ -255,7 +255,7 @@ export const HomeScreen: React.FC<Props> = ({ telemetry, onOpenApp, onLock }) =>
               }}
             >
               <span style={{ fontSize: 10, fontWeight: 700, color: '#94a3b8', letterSpacing: '0.04em' }}>
-                SPEED & GEAR
+                LAJU &amp; GIGI
               </span>
               <span style={{ fontSize: 13.5, fontWeight: 700, color: '#ffffff', marginTop: 2 }}>
                 {speedKmh} km/h [{gearText}]
@@ -274,7 +274,7 @@ export const HomeScreen: React.FC<Props> = ({ telemetry, onOpenApp, onLock }) =>
               }}
             >
               <span style={{ fontSize: 10, fontWeight: 700, color: '#facc15', letterSpacing: '0.04em' }}>
-                WALLET BALANCE
+                SALDO NC
               </span>
               <span style={{ fontSize: 13.5, fontWeight: 700, color: '#facc15', marginTop: 2 }}>
                 {Math.round(telemetry.total_nc || 0).toLocaleString('id-ID')} NC
@@ -283,7 +283,7 @@ export const HomeScreen: React.FC<Props> = ({ telemetry, onOpenApp, onLock }) =>
           </div>
         </div>
 
-        {/* 2. iOS App Icon Grid (4 cols x 2 rows = 8 icons, tablet_gui.cpp:1634-1710) */}
+        {/* 2. App Icon Grid (4 cols x 2 rows = 8 icons) */}
         <div
           style={{
             display: 'grid',

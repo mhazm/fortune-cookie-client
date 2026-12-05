@@ -4,6 +4,8 @@ import { listen } from "@tauri-apps/api/event";
 import { check, Update } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { openUrl } from "@tauri-apps/plugin-opener";
+import packageJson from "../package.json";
+import { PhoneCustomizationSection } from "./PhoneCustomizationSection";
 import {
   LayoutGrid,
   User,
@@ -137,6 +139,30 @@ interface GarageData {
   fuelStock?: number;
   safeboxLevel?: number;
   safeboxStock?: number;
+}
+
+interface PendingOfflineJobSummary {
+  client_job_uuid: string;
+  game_id: string;
+  job_category: string;
+  source_city: string;
+  destination_city: string;
+  cargo_name: string;
+  distance_km: number;
+  end_event: string;
+  ended_at_sec: number;
+  file_name: string;
+}
+
+interface OfflineSyncReport {
+  total: number;
+  synced: number;
+  failed: number;
+  quarantined: number;
+  skipped_game_running: boolean;
+  skipped_locked: boolean;
+  remaining: number;
+  last_error: string;
 }
 
 interface DriverProfileData {
@@ -278,7 +304,7 @@ interface EventsApiResponse {
   };
 }
 
-const APP_VERSION = "1.0.4-beta";
+const APP_VERSION = packageJson.version || "1.0.5-beta";
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<
@@ -346,6 +372,50 @@ export default function App() {
     ats_home_valid: boolean;
   } | null>(null);
   const [hideToTrayOnLaunch, setHideToTrayOnLaunch] = useState(() => localStorage.getItem("nsm_tray_on_launch") === "true");
+  const [pendingOfflineJobs, setPendingOfflineJobs] = useState<PendingOfflineJobSummary[]>([]);
+  const [syncingOfflineJobs, setSyncingOfflineJobs] = useState(false);
+
+  const refreshPendingOfflineJobs = useCallback(async () => {
+    try {
+      const list = await invoke<PendingOfflineJobSummary[]>("get_pending_offline_jobs");
+      setPendingOfflineJobs(Array.isArray(list) ? list : []);
+    } catch {
+      // ignore on non-Tauri preview
+    }
+  }, []);
+
+  const handleSyncPendingOfflineJobs = async () => {
+    if (syncingOfflineJobs) return;
+    setSyncingOfflineJobs(true);
+    try {
+      const report = await invoke<OfflineSyncReport>("sync_pending_offline_jobs");
+      await refreshPendingOfflineJobs();
+      if (report.synced > 0) {
+        notify(
+          `${report.synced} perjalanan offline berhasil dikirim ke server Nismara.`
+        );
+        fetchDriverProfile();
+      } else if (report.skipped_locked) {
+        notify("Pengiriman data sedang berjalan di dalam game.");
+      } else if (report.failed > 0) {
+        console.warn("[OfflineSync] failed:", report.last_error);
+        notify(
+          "Gagal mengirim riwayat perjalanan. Periksa koneksi internet Anda lalu coba lagi.",
+          true
+        );
+      } else if (report.quarantined > 0) {
+        notify(
+          `${report.quarantined} riwayat perjalanan tidak dapat diproses karena datanya rusak.`,
+          true
+        );
+      }
+    } catch (err: any) {
+      console.warn("[OfflineSync] error:", err);
+      notify("Gagal mengirim riwayat perjalanan offline. Coba lagi beberapa saat.", true);
+    } finally {
+      setSyncingOfflineJobs(false);
+    }
+  };
 
   // Toast
   const notify = (message: string, isError = false) => {
@@ -356,13 +426,23 @@ export default function App() {
   };
 
   // Query system status
-  const refreshSystemStatus = async (ets2Override?: string, atsOverride?: string) => {
-    const ePath = ets2Override !== undefined ? ets2Override : customEts2Path;
-    const aPath = atsOverride !== undefined ? atsOverride : customAtsPath;
+  const refreshSystemStatus = async (overrides?: {
+    ets2?: string;
+    ats?: string;
+    truckersmp?: string;
+    haulmp?: string;
+  }) => {
+    const ePath = overrides?.ets2 !== undefined ? overrides.ets2 : customEts2Path;
+    const aPath = overrides?.ats !== undefined ? overrides.ats : customAtsPath;
+    const tmpPath =
+      overrides?.truckersmp !== undefined ? overrides.truckersmp : customTruckersMpPath;
+    const hmpPath = overrides?.haulmp !== undefined ? overrides.haulmp : customHaulMpPath;
     try {
       const res = await invoke<SystemStatus>("get_system_status", {
         customEts2Path: ePath.trim() || null,
         customAtsPath: aPath.trim() || null,
+        customTruckersmpPath: tmpPath.trim() || null,
+        customHaulmpPath: hmpPath.trim() || null,
       });
       setSystemStatus(res);
     } catch (err: any) {
@@ -406,19 +486,26 @@ export default function App() {
       if (update?.available) {
         setAvailableUpdate(update);
         setShowUpdateModal(true);
-        if (manual) notify(`Pembaruan v${update.version} ditemukan!`);
+        if (manual) notify(`Pembaruan v${update.version} tersedia.`);
       } else {
         setAvailableUpdate(null);
-        if (manual) notify(`Nismara Companion sudah dalam versi terbaru (v${APP_VERSION}).`);
+        if (manual) notify(`Nismara Companion sudah versi terbaru (v${APP_VERSION}).`);
       }
     } catch (err: any) {
       console.warn("Tauri updater check error:", err);
       const errMsg = String(err?.message || err);
       if (errMsg.includes("404") || errMsg.includes("Could not fetch a valid release JSON")) {
         setAvailableUpdate(null);
-        if (manual) notify(`Nismara Companion sudah versi terbaru.`);
+        if (manual) notify("Nismara Companion sudah versi terbaru.");
+      } else if (errMsg.includes("fallback platforms")) {
+        if (manual) {
+          notify(
+            "Pembaruan otomatis belum tersedia untuk perangkat ini. Unduh versi terbaru di transport.nismara.web.id/dashboard/tracker.",
+            true
+          );
+        }
       } else if (manual) {
-        notify(`Pemeriksaan pembaruan: ${errMsg}`, true);
+        notify("Gagal memeriksa pembaruan. Periksa koneksi internet Anda lalu coba lagi.", true);
       }
     } finally {
       setUpdateChecking(false);
@@ -442,7 +529,7 @@ export default function App() {
             minVersion: data.minVersion,
             latestVersion: data.latestVersion || data.minVersion,
             downloadUrl:
-              data.downloadUrl || "https://github.com/mhazm/fortune-cookie-client/releases/latest",
+              data.downloadUrl || "https://transport.nismara.web.id/dashboard/tracker",
           });
         } else {
           setServerVersionAlert(null);
@@ -456,11 +543,12 @@ export default function App() {
   // Auto Sync Plugins
   const handleAutoSyncPlugins = async (silent = false) => {
     try {
-      const msg = await invoke<string>("auto_sync_plugins");
-      if (!silent) notify(msg || "Sinkronisasi plugin berhasil!");
+      await invoke<string>("auto_sync_plugins");
+      if (!silent) notify("Pelacak dalam game berhasil diperbarui.");
       refreshSystemStatus();
     } catch (err: any) {
-      if (!silent) notify(`Gagal auto-sync: ${err}`, true);
+      console.warn("[PluginSync] error:", err);
+      if (!silent) notify("Gagal memperbarui pelacak dalam game. Pastikan game sedang ditutup lalu coba lagi.", true);
     }
   };
 
@@ -469,6 +557,8 @@ export default function App() {
     if (!availableUpdate) return;
     setUpdateDownloading(true);
     try {
+      // Unlock RunEvent::ExitRequested so Windows NSIS installer & relaunch() can cleanly exit tray process
+      await invoke("prepare_for_update", { allow: true }).catch(() => {});
       let downloadedBytes = 0;
       let totalBytes = 0;
       await availableUpdate.downloadAndInstall((event) => {
@@ -485,7 +575,9 @@ export default function App() {
         await relaunch();
       }, 1200);
     } catch (err: any) {
-      notify(`Gagal mengunduh pembaruan: ${err?.message || err}`, true);
+      invoke("prepare_for_update", { allow: false }).catch(() => {});
+      console.warn("[Updater] download error:", err);
+      notify("Gagal mengunduh pembaruan. Periksa koneksi internet Anda lalu coba lagi.", true);
       setUpdateDownloading(false);
     }
   };
@@ -509,11 +601,11 @@ export default function App() {
       if (list.length > 0) {
         setArticles(list);
       } else {
-        setNewsError("Tidak ada artikel yang ditemukan saat ini.");
+        setNewsError("Belum ada berita saat ini.");
       }
     } catch (err: any) {
       console.error("[News] Failed to load news:", err);
-      setNewsError(`Gagal memuat berita dari server (${err?.message || String(err)}).`);
+      setNewsError("Gagal memuat berita. Periksa koneksi internet Anda lalu coba lagi.");
     } finally {
       setNewsLoading(false);
     }
@@ -543,11 +635,11 @@ export default function App() {
       if (json?.success && json?.data?.feed) {
         setEventsFeed(json.data.feed);
       } else {
-        setEventsError("Data event tidak tersedia.");
+        setEventsError("Belum ada event saat ini.");
       }
     } catch (err: any) {
       console.error("[Events] Failed to load events:", err);
-      setEventsError(err?.message || String(err) || "Gagal memuat event dari server.");
+      setEventsError("Gagal memuat daftar event. Periksa koneksi internet Anda lalu coba lagi.");
     } finally {
       setEventsLoading(false);
     }
@@ -561,7 +653,7 @@ export default function App() {
   const handleCopyCouponCode = (code: string) => {
     navigator.clipboard.writeText(code);
     setCopiedCouponCode(code);
-    notify(`Kode kupon "${code}" berhasil disalin!`);
+    notify(`Kode kupon "${code}" disalin.`);
     setTimeout(() => setCopiedCouponCode(null), 3000);
   };
 
@@ -575,18 +667,19 @@ export default function App() {
       else if (clientId === "truckersmp") customPath = customTruckersMpPath.trim() || null;
       else if (clientId === "haulmp") customPath = customHaulMpPath.trim() || null;
 
-      const msg = await invoke<string>("launch_client", {
+      await invoke<string>("launch_client", {
         clientId,
         customPath,
       });
-      notify(msg || `Meluncurkan ${clientId.toUpperCase()}...`);
+      notify(`Membuka ${clientId.toUpperCase()}...`);
 
       if (hideToTrayOnLaunch) {
         await invoke("hide_to_tray").catch(() => {});
       }
       setTimeout(() => refreshSystemStatus(), 2500);
     } catch (err: any) {
-      notify(`Gagal meluncurkan game: ${err}`, true);
+      console.warn("[Launch] error:", err);
+      notify("Gagal membuka game. Periksa lokasi folder game di menu Pengaturan.", true);
     } finally {
       setLoadingAction(null);
     }
@@ -596,17 +689,18 @@ export default function App() {
     setLoadingAction(`install_${gameId}`);
     const customPath = gameId === "ets2" ? customEts2Path : customAtsPath;
     try {
-      const msg = await invoke<string>("install_plugin", {
+      await invoke<string>("install_plugin", {
         gameId,
         customGamePath: customPath.trim() || null,
       });
       await invoke<PluginConfigPayload>("save_plugin_config", {
         driverToken: null,
       }).catch(() => {});
-      notify(msg || `Plugin berhasil dipasang ke folder game!`);
+      notify("Pelacak dalam game berhasil dipasang.");
       refreshSystemStatus();
     } catch (err: any) {
-      notify(`Gagal memasang plugin: ${err}`, true);
+      console.warn("[InstallPlugin] error:", err);
+      notify("Gagal memasang pelacak dalam game. Pastikan game sedang ditutup dan lokasi folder sudah benar.", true);
     } finally {
       setLoadingAction(null);
     }
@@ -638,15 +732,20 @@ export default function App() {
 
   useEffect(() => {
     refreshGameHomeDirs();
-  }, [refreshGameHomeDirs]);
+    refreshPendingOfflineJobs();
+    const timer = setInterval(() => {
+      refreshPendingOfflineJobs();
+    }, 30000);
+    return () => clearInterval(timer);
+  }, [refreshGameHomeDirs, refreshPendingOfflineJobs]);
 
   // Native File Picker for .exe (TruckersMP / HaulMP)
   const handleBrowseExecutable = async (key: "ets2" | "ats" | "truckersmp" | "haulmp") => {
     const titleMap = {
-      ets2: "Pilih file eksekusi Euro Truck Simulator 2 (eurotrucks2.exe)",
-      ats: "Pilih file eksekusi American Truck Simulator (amtrucks.exe)",
-      truckersmp: "Pilih file eksekusi TruckersMP Launcher (Launcher.exe)",
-      haulmp: "Pilih file eksekusi HaulMP (haulmp.exe)",
+      ets2: "Pilih aplikasi Euro Truck Simulator 2 (eurotrucks2.exe)",
+      ats: "Pilih aplikasi American Truck Simulator (amtrucks.exe)",
+      truckersmp: "Pilih aplikasi TruckersMP Launcher (TruckersMP-Launcher.exe)",
+      haulmp: "Pilih aplikasi HaulMP (HaulMP.exe)",
     };
     try {
       const selected = await invoke<string | null>("select_executable_file", {
@@ -667,13 +766,16 @@ export default function App() {
           localStorage.setItem("nsm_haulmp_path", selected);
         }
         notify(`Lokasi ${key.toUpperCase()} berhasil dipilih: ${selected}`);
-        refreshSystemStatus(
-          key === "ets2" ? selected : customEts2Path.trim(),
-          key === "ats" ? selected : customAtsPath.trim()
-        );
+        refreshSystemStatus({
+          ets2: key === "ets2" ? selected : customEts2Path.trim(),
+          ats: key === "ats" ? selected : customAtsPath.trim(),
+          truckersmp: key === "truckersmp" ? selected : customTruckersMpPath.trim(),
+          haulmp: key === "haulmp" ? selected : customHaulMpPath.trim(),
+        });
       }
     } catch (err: any) {
-      notify(`Gagal memilih file: ${err}`, true);
+      console.warn("[BrowseExecutable] error:", err);
+      notify("Gagal memilih file. Coba lagi.", true);
     }
   };
 
@@ -684,8 +786,8 @@ export default function App() {
     const titleMap = {
       ets2_install: "Pilih Folder Instalasi Euro Truck Simulator 2",
       ats_install: "Pilih Folder Instalasi American Truck Simulator",
-      ets2_home: "Pilih Folder Documents / Home Euro Truck Simulator 2",
-      ats_home: "Pilih Folder Documents / Home American Truck Simulator",
+      ets2_home: "Pilih Folder Documents Euro Truck Simulator 2",
+      ats_home: "Pilih Folder Documents American Truck Simulator",
     };
     try {
       const selected = await invoke<string | null>("select_directory", {
@@ -697,12 +799,12 @@ export default function App() {
         setCustomEts2Path(selected);
         localStorage.setItem("nsm_ets2_path", selected);
         notify(`Folder instalasi ETS2 dipilih: ${selected}`);
-        refreshSystemStatus(selected, customAtsPath.trim());
+        refreshSystemStatus({ ets2: selected });
       } else if (target === "ats_install") {
         setCustomAtsPath(selected);
         localStorage.setItem("nsm_ats_path", selected);
         notify(`Folder instalasi ATS dipilih: ${selected}`);
-        refreshSystemStatus(customEts2Path.trim(), selected);
+        refreshSystemStatus({ ats: selected });
       } else if (target === "ets2_home") {
         setCustomEts2HomeDir(selected);
         const saved = await invoke<{
@@ -715,7 +817,7 @@ export default function App() {
           atsHomeDir: customAtsHomeDir.trim(),
         });
         setDetectedHomeInfo(saved);
-        notify(`Game Home Directory ETS2 disimpan: ${selected}`);
+        notify(`Folder Documents ETS2 disimpan: ${selected}`);
         refreshSystemStatus();
       } else if (target === "ats_home") {
         setCustomAtsHomeDir(selected);
@@ -729,11 +831,12 @@ export default function App() {
           atsHomeDir: selected,
         });
         setDetectedHomeInfo(saved);
-        notify(`Game Home Directory ATS disimpan: ${selected}`);
+        notify(`Folder Documents ATS disimpan: ${selected}`);
         refreshSystemStatus();
       }
     } catch (err: any) {
-      notify(`Gagal memilih folder: ${err}`, true);
+      console.warn("[BrowseDir] error:", err);
+      notify("Gagal memilih folder. Coba lagi.", true);
     }
   };
 
@@ -744,19 +847,19 @@ export default function App() {
       if (target === "ets2_install") {
         setCustomEts2Path("");
         localStorage.removeItem("nsm_ets2_path");
-        refreshSystemStatus("", customAtsPath.trim());
+        refreshSystemStatus({ ets2: "" });
       } else if (target === "ats_install") {
         setCustomAtsPath("");
         localStorage.removeItem("nsm_ats_path");
-        refreshSystemStatus(customEts2Path.trim(), "");
+        refreshSystemStatus({ ats: "" });
       } else if (target === "truckersmp") {
         setCustomTruckersMpPath("");
         localStorage.removeItem("nsm_truckersmp_path");
-        refreshSystemStatus();
+        refreshSystemStatus({ truckersmp: "" });
       } else if (target === "haulmp") {
         setCustomHaulMpPath("");
         localStorage.removeItem("nsm_haulmp_path");
-        refreshSystemStatus();
+        refreshSystemStatus({ haulmp: "" });
       } else if (target === "ets2_home") {
         setCustomEts2HomeDir("");
         const saved = await invoke<{
@@ -784,9 +887,10 @@ export default function App() {
         setDetectedHomeInfo(saved);
         refreshSystemStatus();
       }
-      notify("Direktori direset ke deteksi otomatis.");
+      notify("Lokasi folder dikembalikan ke deteksi otomatis.");
     } catch (err: any) {
-      notify(`Gagal mereset direktori: ${err}`, true);
+      console.warn("[ResetDir] error:", err);
+      notify("Gagal mengembalikan lokasi folder. Coba lagi.", true);
     }
   };
 
@@ -810,8 +914,13 @@ export default function App() {
     } catch {
       // non-blocking
     }
-    notify("Pengaturan direktori game & home berhasil disimpan!");
-    refreshSystemStatus(customEts2Path.trim(), customAtsPath.trim());
+    notify("Pengaturan lokasi game berhasil disimpan.");
+    refreshSystemStatus({
+      ets2: customEts2Path.trim(),
+      ats: customAtsPath.trim(),
+      truckersmp: customTruckersMpPath.trim(),
+      haulmp: customHaulMpPath.trim(),
+    });
   };
 
   const handleStartDiscordLogin = async () => {
@@ -820,11 +929,12 @@ export default function App() {
     try {
       const res = await invoke<{ session_id: string; auth_url: string }>("start_discord_login");
       setDiscordSessionId(res.session_id);
-      notify("Browser terbuka — silakan klik Authorize di halaman Discord.");
+      notify("Browser sudah dibuka. Klik Authorize di halaman Discord untuk melanjutkan.");
     } catch (err: any) {
+      console.warn("[DiscordLogin] error:", err);
       setDiscordLoginPending(false);
       setDiscordSessionId(null);
-      notify(`Gagal memulai login Discord: ${err?.message || err}`, true);
+      notify("Gagal memulai login Discord. Periksa koneksi internet Anda lalu coba lagi.", true);
     }
   };
 
@@ -839,12 +949,13 @@ export default function App() {
       await invoke<boolean>("set_rpc_setting", { enabled: nextEnabled });
       notify(
         nextEnabled
-          ? "Discord Rich Presence diaktifkan (otomatis tampil saat ETS2/ATS berjalan)."
-          : "Discord Rich Presence dinonaktifkan."
+          ? "Status aktivitas Discord diaktifkan saat ETS2/ATS berjalan."
+          : "Status aktivitas Discord dinonaktifkan."
       );
     } catch (err: any) {
+      console.warn("[DiscordRPC] error:", err);
       setDiscordRpcEnabled(!nextEnabled);
-      notify(`Gagal menyimpan pengaturan Discord RPC: ${err}`, true);
+      notify("Gagal menyimpan pengaturan status Discord. Coba lagi.", true);
     }
   };
 
@@ -859,7 +970,8 @@ export default function App() {
       setDiscordRejected(null);
       notify("Anda telah keluar dari akun driver di perangkat ini.");
     } catch (err: any) {
-      notify(`Gagal keluar dari sesi: ${err}`, true);
+      console.warn("[Logout] error:", err);
+      notify("Gagal keluar dari akun. Coba lagi.", true);
     }
   };
 
@@ -896,7 +1008,7 @@ export default function App() {
           setDiscordRejected(null);
           setHasDriverToken(true);
           fetchDriverProfile();
-          notify(`Berhasil login sebagai ${res.driver_name || "Driver Nismara"}!`);
+          notify(`Berhasil masuk sebagai ${res.driver_name || "Driver Nismara"}.`);
         } else if (res.status === "rejected") {
           setDiscordLoginPending(false);
           setDiscordSessionId(null);
@@ -1021,7 +1133,7 @@ export default function App() {
       document.removeEventListener("visibilitychange", handleVisibilityOrFocus);
       window.removeEventListener("focus", handleVisibilityOrFocus);
     };
-  }, [customEts2Path, customAtsPath, hasDriverToken]);
+  }, [customEts2Path, customAtsPath, customTruckersMpPath, customHaulMpPath, hasDriverToken]);
 
   // Rotate News Ticker every 8s
   useEffect(() => {
@@ -1154,11 +1266,11 @@ export default function App() {
           <div className="px-8 py-7 space-y-6 text-center">
             <div className="space-y-2">
               <h1 className="text-xl font-extrabold text-white tracking-tight">
-                Selamat Datang, Driver!
+                Selamat Datang, Driver
               </h1>
               <p className="text-xs text-slate-400 leading-relaxed">
-                Masuk menggunakan akun Discord resmi Anda untuk membuka launcher game,
-                sinkronisasi telemetri ETS2 &amp; ATS, serta Discord Rich Presence.
+                Masuk dengan akun Discord Anda untuk membuka game,
+                mencatat perjalanan ETS2 &amp; ATS otomatis, dan menampilkan status di Discord.
               </p>
             </div>
 
@@ -1190,7 +1302,7 @@ export default function App() {
                     className="w-full py-3.5 px-5 rounded-xl bg-[#5865F2]/75 text-white font-bold text-sm flex items-center justify-center gap-2.5 cursor-wait"
                   >
                     <RefreshCw className="w-4 h-4 animate-spin" />
-                    <span>Menunggu Otorisasi di Browser...</span>
+                    <span>Menunggu persetujuan di browser...</span>
                   </button>
                   <button
                     onClick={handleCancelDiscordLogin}
@@ -1207,7 +1319,7 @@ export default function App() {
                   <svg className="w-5 h-5 fill-current" viewBox="0 0 24 24" aria-hidden="true">
                     <path d="M20.317 4.37a19.791 19.791 0 0 0-4.885-1.515.074.074 0 0 0-.079.037c-.21.375-.444.864-.608 1.25a18.27 18.27 0 0 0-5.487 0 12.64 12.64 0 0 0-.617-1.25.077.077 0 0 0-.079-.037A19.736 19.736 0 0 0 3.677 4.37a.07.07 0 0 0-.032.027C.533 9.046-.32 13.58.099 18.057a.082.082 0 0 0 .031.057 19.9 19.9 0 0 0 5.993 3.03.078.078 0 0 0 .084-.028c.462-.63.874-1.295 1.226-1.994.021-.041.001-.09-.041-.106a13.107 13.107 0 0 1-1.872-.892.077.077 0 0 1-.008-.128 10.2 10.2 0 0 0 .372-.292.074.074 0 0 1 .077-.01c3.928 1.793 8.18 1.793 12.062 0a.074.074 0 0 1 .078.01c.12.098.246.198.373.292a.077.077 0 0 1-.006.127 12.299 12.299 0 0 1-1.873.892.077.077 0 0 0-.041.107c.36.698.772 1.362 1.225 1.993a.076.076 0 0 0 .084.028 19.839 19.839 0 0 0 6.002-3.03.077.077 0 0 0 .032-.054c.5-5.177-.838-9.674-3.549-13.66a.061.061 0 0 0-.031-.028zM8.02 15.33c-1.183 0-2.157-1.085-2.157-2.419 0-1.333.956-2.419 2.157-2.419 1.21 0 2.176 1.096 2.157 2.42 0 1.333-.956 2.418-2.157 2.418zm7.975 0c-1.183 0-2.157-1.085-2.157-2.419 0-1.333.955-2.419 2.157-2.419 1.21 0 2.176 1.096 2.157 2.42 0 1.333-.946 2.418-2.157 2.418z" />
                   </svg>
-                  <span>Login with Discord</span>
+                  <span>Masuk dengan Discord</span>
                 </button>
               )}
             </div>
@@ -1286,7 +1398,7 @@ export default function App() {
                   ? "bg-sky-500/15 text-sky-400 border border-sky-500/30 shadow-inner shadow-sky-500/10"
                   : "text-slate-400 hover:text-slate-200 hover:bg-slate-800/50"
               }`}
-              title="Klien Game & Launcher"
+              title="Daftar Game & Launcher"
             >
               <LayoutGrid className="w-5 h-5 mb-1" />
               <span className="text-[11px] font-medium">Launcher</span>
@@ -1300,7 +1412,7 @@ export default function App() {
                   ? "bg-sky-500/15 text-sky-400 border border-sky-500/30 shadow-inner shadow-sky-500/10"
                   : "text-slate-400 hover:text-slate-200 hover:bg-slate-800/50"
               }`}
-              title="Profil Akun & Manifest Job"
+              title="Profil Akun & Status Pengiriman"
             >
               <User className="w-5 h-5 mb-1" />
               <span className="text-[11px] font-medium">Account</span>
@@ -1349,7 +1461,7 @@ export default function App() {
               }`}
               title={
                 activeEventsCount > 0
-                  ? `${activeEventsCount} Event Aktif Sedang Berlangsung!`
+                  ? `${activeEventsCount} Event Sedang Berlangsung`
                   : "Event & Kontrak Komunitas"
               }
             >
@@ -1409,7 +1521,7 @@ export default function App() {
           <div className="flex items-center gap-3 overflow-hidden">
             <div className="flex items-center gap-1.5 px-2.5 py-0.5 rounded-md bg-amber-500/15 border border-amber-500/30 text-amber-300 font-bold text-[10px] tracking-wider shrink-0 uppercase">
               <Sparkles className="w-3 h-3 text-amber-400" />
-              <span>News Ticker</span>
+              <span>Berita Terbaru</span>
             </div>
 
             {articles.length > 0 ? (
@@ -1433,7 +1545,7 @@ export default function App() {
               <button
                 onClick={() => setActiveTab("account")}
                 className="flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-sky-500/15 border border-sky-500/30 text-sky-300 hover:bg-sky-500/25 text-[11px] font-semibold transition-all cursor-pointer"
-                title="Lihat Manifest Pengiriman di Menu Account"
+                title="Lihat detail pengiriman di menu Akun"
               >
                 <span className="w-1.5 h-1.5 rounded-full bg-sky-400 animate-ping" />
                 <span>Job #{driverProfile.ongoingJob.jobId}</span>
@@ -1454,8 +1566,8 @@ export default function App() {
             <div className="flex items-center gap-2.5">
               <ShieldAlert className="w-4 h-4 text-rose-400 shrink-0 animate-pulse" />
               <span>
-                <strong>VERSI KLIEN TIDAK SESUAI:</strong> Server Nismara mewajibkan versi minimum{" "}
-                <strong>v{serverVersionAlert.minVersion}</strong>.
+                <strong>Versi aplikasi terlalu lama:</strong> Perbarui ke minimal{" "}
+                <strong>v{serverVersionAlert.minVersion}</strong> agar bisa terus digunakan.
               </span>
             </div>
             <a
@@ -1470,6 +1582,42 @@ export default function App() {
           </div>
         )}
 
+        {/* PENDING OFFLINE JOBS SYNC BANNER */}
+        {hasDriverToken && pendingOfflineJobs.length > 0 && (
+          <div className="bg-gradient-to-r from-amber-950/90 via-slate-900 to-amber-950/90 border-b border-amber-500/40 px-6 py-2.5 flex items-center justify-between gap-4 text-xs text-amber-100 backdrop-blur-md z-40 shadow-lg shadow-amber-950/40">
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="w-7 h-7 rounded-lg bg-amber-500/20 border border-amber-400/40 flex items-center justify-center shrink-0 text-amber-300">
+                <RefreshCw className={`w-3.5 h-3.5 ${syncingOfflineJobs ? "animate-spin" : ""}`} />
+              </div>
+              <div className="min-w-0">
+                <div className="font-bold text-amber-200 flex items-center gap-2">
+                  <span>{pendingOfflineJobs.length} Pekerjaan Offline Menunggu Sinkronisasi</span>
+                </div>
+                <div className="text-[11px] text-amber-200/75 truncate">
+                  {pendingOfflineJobs
+                    .slice(0, 2)
+                    .map(
+                      (j) =>
+                        `${j.source_city} → ${j.destination_city} (${Math.round(j.distance_km).toLocaleString("id-ID")} km)`
+                    )
+                    .join(" • ")}
+                  {pendingOfflineJobs.length > 2
+                    ? ` • +${pendingOfflineJobs.length - 2} lainnya`
+                    : ""}
+                </div>
+              </div>
+            </div>
+            <button
+              onClick={handleSyncPendingOfflineJobs}
+              disabled={syncingOfflineJobs}
+              className="px-3.5 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-60 text-slate-950 font-bold text-[11px] flex items-center gap-1.5 transition-all shadow-md shrink-0 cursor-pointer"
+            >
+              <RefreshCw className={`w-3 h-3 ${syncingOfflineJobs ? "animate-spin" : ""}`} />
+              <span>{syncingOfflineJobs ? "Menyinkronkan..." : "Sinkronkan Sekarang"}</span>
+            </button>
+          </div>
+        )}
+
         {/* TAB 1: LAUNCHER (3-CARD LAYOUT: ETS2 | ATS | UNIFIED MULTIPLAYER STACK) */}
         {activeTab === "games" && (
           <div className="flex-1 w-full h-[calc(100vh-40px)] relative overflow-hidden bg-[#060a12] p-4">
@@ -1481,7 +1629,7 @@ export default function App() {
                 <div className="space-y-2 max-w-md">
                   <h3 className="text-xl font-bold text-white">Game Belum Terdeteksi di PC Ini</h3>
                   <p className="text-xs text-slate-400 leading-relaxed">
-                    Nismara Companion belum menemukan instalasi <strong>ETS2</strong>, <strong>ATS</strong>, <strong>TruckersMP</strong>, maupun <strong>HaulMP</strong> secara otomatis. Silakan atur folder instalasi &amp; folder Documents game kamu di menu Pengaturan.
+                    Nismara Companion belum menemukan folder <strong>ETS2</strong>, <strong>ATS</strong>, <strong>TruckersMP</strong>, atau <strong>HaulMP</strong> di komputer Anda. Atur lokasinya di menu Pengaturan.
                   </p>
                 </div>
                 <button
@@ -1525,7 +1673,7 @@ export default function App() {
                 <div className="space-y-2">
                   <h2 className="text-2xl font-bold text-white">Masuk sebagai Driver Nismara</h2>
                   <p className="text-sm text-slate-400 leading-relaxed">
-                    Hubungkan akun Discord Anda dengan 1 klik untuk menyinkronkan profil, armada, garasi, dan plugin in-game ETS2 / ATS secara otomatis.
+                    Hubungkan akun Discord Anda dalam 1 klik untuk menyinkronkan profil, armada, garasi, dan pencatat perjalanan ETS2 / ATS.
                   </p>
                 </div>
 
@@ -1553,7 +1701,7 @@ export default function App() {
                         className="px-6 py-3 rounded-xl bg-[#5865F2]/70 text-white font-bold text-sm flex items-center gap-2.5 cursor-wait"
                       >
                         <RefreshCw className="w-4 h-4 animate-spin" />
-                        <span>Menunggu Otorisasi di Browser...</span>
+                        <span>Menunggu persetujuan di browser...</span>
                       </button>
                       <button
                         onClick={handleCancelDiscordLogin}
@@ -1568,7 +1716,7 @@ export default function App() {
                       className="px-6 py-3 rounded-xl bg-[#5865F2] hover:bg-[#4752C4] text-white font-bold text-sm flex items-center gap-2.5 shadow-xl shadow-[#5865F2]/30 transition-all cursor-pointer"
                     >
                       <ExternalLink className="w-4 h-4" />
-                      <span>Login with Discord</span>
+                      <span>Masuk dengan Discord</span>
                     </button>
                   )}
                 </div>
@@ -1659,7 +1807,7 @@ export default function App() {
                     <div className="flex items-center gap-2.5">
                       <span className="w-2.5 h-2.5 rounded-full bg-sky-400 animate-ping" />
                       <span className="text-xs font-bold text-sky-400 uppercase tracking-widest">
-                        PENGIRIMAN AKTIF (ONGOING MANIFEST)
+                        PENGIRIMAN AKTIF
                       </span>
                     </div>
                     <div className="flex items-center gap-2">
@@ -1745,7 +1893,7 @@ export default function App() {
                     <div className="flex items-center gap-2">
                       <CheckCircle2 className="w-4 h-4 text-emerald-400" />
                       <span className="text-xs font-bold text-emerald-400 uppercase tracking-widest">
-                        Bukti Pengiriman Terakhir Selesai
+                        Pengiriman Terakhir
                       </span>
                     </div>
                     {driverProfile.lastCompletedJob.deliveredAt && (
@@ -1799,7 +1947,7 @@ export default function App() {
                 </div>
               ) : (
                 <div className="p-6 rounded-2xl bg-slate-900/60 border border-slate-800 text-center text-xs text-slate-400">
-                  Tidak ada pengiriman aktif saat ini. Silakan ambil pekerjaan di dalam game ETS2 atau ATS untuk memulai telemetri otomatis.
+                  Belum ada pengiriman aktif. Ambil pekerjaan di ETS2 atau ATS agar perjalanan tercatat otomatis.
                 </div>
               )}
             </div>
@@ -1836,7 +1984,7 @@ export default function App() {
                   <div className="p-4 rounded-xl bg-slate-900/80 border border-slate-800">
                     <div className="flex items-center justify-center gap-1.5 text-slate-400 text-xs mb-1">
                       <Ticket className="w-3.5 h-3.5" />
-                      <span>Brankas Safebox</span>
+                      <span>Brankas Tiket</span>
                     </div>
                     <span className="font-mono text-base font-bold text-white">
                       {(driverProfile.garage.safeboxStock ?? 0).toLocaleString()} Tiket
@@ -1913,7 +2061,7 @@ export default function App() {
                   <span>Kabar & Pengumuman Nismara</span>
                 </h2>
                 <p className="text-sm text-slate-400 mt-1">
-                  Kabar resmi, log pembaruan, dan pengumuman komunitas Nismara Group dari Sanity CMS.
+                  Berita resmi, catatan pembaruan, dan pengumuman komunitas Nismara Group.
                 </p>
               </div>
 
@@ -2051,7 +2199,7 @@ export default function App() {
                             className="px-3 py-1.5 rounded-lg bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/30 text-sky-300 text-xs font-semibold flex items-center gap-1.5 transition-all cursor-pointer"
                           >
                             <BookOpen className="w-3.5 h-3.5" />
-                            <span>Baca Rincian</span>
+                            <span>Baca Selengkapnya</span>
                           </button>
 
                           {article.slug?.current && (
@@ -2061,7 +2209,7 @@ export default function App() {
                                 openUrl(url).catch(() => window.open(url, "_blank"));
                               }}
                               className="text-slate-400 hover:text-white p-1.5 rounded-lg hover:bg-slate-800 transition-colors cursor-pointer"
-                              title="Buka di Browser Web"
+                              title="Buka di Browser"
                             >
                               <ExternalLink className="w-4 h-4" />
                             </button>
@@ -2217,7 +2365,7 @@ export default function App() {
                           <Calendar className="w-3.5 h-3.5 text-slate-500" />
                           <span>
                             {formatNewsDate(item.startDate || "")}
-                            {item.endDate ? ` — ${formatNewsDate(item.endDate)}` : ""}
+                            {item.endDate ? ` - ${formatNewsDate(item.endDate)}` : ""}
                           </span>
                         </div>
 
@@ -2294,7 +2442,7 @@ export default function App() {
                 <span>Pengaturan Nismara Companion</span>
               </h2>
               <p className="text-sm text-slate-400 mt-1">
-                Konfigurasi lokasi game, akun Discord, Discord Rich Presence, dan pengaturan aplikasi.
+                Atur lokasi game, akun Discord, status Discord, dan preferensi aplikasi.
               </p>
             </div>
 
@@ -2319,11 +2467,11 @@ export default function App() {
                       <div className="flex items-center gap-2.5">
                         <FolderOpen className="w-5 h-5 text-sky-400" />
                         <h3 className="text-sm font-bold text-slate-100 uppercase tracking-wider">
-                          Game Settings &amp; Direktori
+                          Lokasi Folder Game
                         </h3>
                       </div>
                       <p className="text-xs text-slate-400 mt-1">
-                        Otomatis mendeteksi folder instalasi &amp; Documents game. Gunakan tombol Browse jika game atau folder Documents berada di lokasi kustom.
+                        Folder instalasi dan Documents game dideteksi otomatis. Klik Pilih jika lokasinya berbeda.
                       </p>
                     </div>
                     <div className="flex items-center gap-2">
@@ -2332,7 +2480,7 @@ export default function App() {
                         onClick={() => {
                           refreshGameHomeDirs();
                           refreshSystemStatus();
-                          notify("Memindai ulang direktori game & Documents...");
+                          notify("Mencari ulang folder game & Documents...");
                         }}
                         className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-semibold text-xs flex items-center gap-1.5 transition-all cursor-pointer"
                       >
@@ -2373,7 +2521,7 @@ export default function App() {
                       {/* ETS2 Install Dir */}
                       <div className="space-y-1.5">
                         <label className="text-xs font-semibold text-slate-300">
-                          Game Installation Directory
+                          Folder Instalasi Game
                         </label>
                         <div className="flex items-center gap-1.5">
                           <input
@@ -2398,7 +2546,7 @@ export default function App() {
                             onClick={() => handleBrowseDirectory("ets2_install")}
                             className="px-3.5 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 text-xs font-semibold transition-all cursor-pointer whitespace-nowrap shrink-0"
                           >
-                            Browse
+                            Pilih
                           </button>
                         </div>
                       </div>
@@ -2407,7 +2555,7 @@ export default function App() {
                       <div className="space-y-1.5">
                         <div className="flex items-center justify-between gap-2">
                           <label className="text-xs font-semibold text-slate-300">
-                            Game Home Directory (Documents)
+                            Folder Documents Game
                           </label>
                           {detectedHomeInfo && (
                             <span
@@ -2416,7 +2564,7 @@ export default function App() {
                               }`}
                             >
                               {detectedHomeInfo.ets2_home_valid
-                                ? "● config.cfg / game.log ditemukan"
+                                ? "● Folder profil game ditemukan"
                                 : "● Folder profil belum ditemukan"}
                             </span>
                           )}
@@ -2444,7 +2592,7 @@ export default function App() {
                             onClick={() => handleBrowseDirectory("ets2_home")}
                             className="px-3.5 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 text-xs font-semibold transition-all cursor-pointer whitespace-nowrap shrink-0"
                           >
-                            Browse
+                            Pilih
                           </button>
                         </div>
                       </div>
@@ -2474,7 +2622,7 @@ export default function App() {
                       {/* ATS Install Dir */}
                       <div className="space-y-1.5">
                         <label className="text-xs font-semibold text-slate-300">
-                          Game Installation Directory
+                          Folder Instalasi Game
                         </label>
                         <div className="flex items-center gap-1.5">
                           <input
@@ -2499,7 +2647,7 @@ export default function App() {
                             onClick={() => handleBrowseDirectory("ats_install")}
                             className="px-3.5 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 text-xs font-semibold transition-all cursor-pointer whitespace-nowrap shrink-0"
                           >
-                            Browse
+                            Pilih
                           </button>
                         </div>
                       </div>
@@ -2508,7 +2656,7 @@ export default function App() {
                       <div className="space-y-1.5">
                         <div className="flex items-center justify-between gap-2">
                           <label className="text-xs font-semibold text-slate-300">
-                            Game Home Directory (Documents)
+                            Folder Documents Game
                           </label>
                           {detectedHomeInfo && (
                             <span
@@ -2517,7 +2665,7 @@ export default function App() {
                               }`}
                             >
                               {detectedHomeInfo.ats_home_valid
-                                ? "● config.cfg / game.log ditemukan"
+                                ? "● Folder profil game ditemukan"
                                 : "● Folder profil belum ditemukan"}
                             </span>
                           )}
@@ -2545,7 +2693,7 @@ export default function App() {
                             onClick={() => handleBrowseDirectory("ats_home")}
                             className="px-3.5 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 text-xs font-semibold transition-all cursor-pointer whitespace-nowrap shrink-0"
                           >
-                            Browse
+                            Pilih
                           </button>
                         </div>
                       </div>
@@ -2555,7 +2703,7 @@ export default function App() {
                   {/* MULTIPLAYER CLIENTS BLOCK */}
                   <div className="pt-5 border-t border-slate-800/80 space-y-4">
                     <h4 className="text-xs font-bold uppercase tracking-wider text-slate-400">
-                      Multiplayer Launchers (Opsional)
+                      Launcher Multiplayer (Opsional)
                     </h4>
 
                     {/* TruckersMP */}
@@ -2569,7 +2717,7 @@ export default function App() {
                       </div>
                       <div className="flex-1 w-full space-y-1">
                         <label className="text-xs font-semibold text-slate-300">
-                          TruckersMP Launcher (.exe)
+                          Aplikasi TruckersMP
                         </label>
                         <div className="flex items-center gap-1.5">
                           <input
@@ -2594,7 +2742,7 @@ export default function App() {
                             onClick={() => handleBrowseExecutable("truckersmp")}
                             className="px-3.5 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 text-xs font-semibold transition-all cursor-pointer whitespace-nowrap shrink-0"
                           >
-                            Browse
+                            Pilih
                           </button>
                         </div>
                       </div>
@@ -2611,7 +2759,7 @@ export default function App() {
                       </div>
                       <div className="flex-1 w-full space-y-1">
                         <label className="text-xs font-semibold text-slate-300">
-                          HaulMP Client (.exe)
+                          Aplikasi HaulMP
                         </label>
                         <div className="flex items-center gap-1.5">
                           <input
@@ -2636,7 +2784,7 @@ export default function App() {
                             onClick={() => handleBrowseExecutable("haulmp")}
                             className="px-3.5 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 text-xs font-semibold transition-all cursor-pointer whitespace-nowrap shrink-0"
                           >
-                            Browse
+                            Pilih
                           </button>
                         </div>
                       </div>
@@ -2655,7 +2803,7 @@ export default function App() {
                       className="rounded border-slate-700 text-sky-500 focus:ring-0 cursor-pointer"
                     />
                     <span className="text-xs text-slate-300">
-                      Sembunyikan otomatis Nismara Companion ke System Tray saat game diluncurkan
+                      Sembunyikan Nismara Companion ke area tray saat game dibuka
                     </span>
                   </div>
                 </div>
@@ -2670,7 +2818,7 @@ export default function App() {
                     Akun Driver Discord
                   </h3>
                   <p className="text-xs text-slate-400 mt-0.5">
-                    Login 1 klik dengan Discord untuk menyinkronkan Companion & plugin in-game secara otomatis.
+                    Masuk 1 klik lewat Discord agar data Companion dan pelacak dalam game tersambung otomatis.
                   </p>
                 </div>
 
@@ -2679,7 +2827,7 @@ export default function App() {
                     onClick={handleClearPluginToken}
                     className="px-3.5 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-300 font-semibold text-xs transition-all cursor-pointer"
                   >
-                    Logout Akun
+                    Keluar Akun
                   </button>
                 ) : discordLoginPending ? (
                   <div className="flex items-center gap-2">
@@ -2700,7 +2848,7 @@ export default function App() {
                     className="px-4 py-2 rounded-xl bg-[#5865F2] hover:bg-[#4752C4] text-white font-bold text-xs flex items-center gap-2 shadow-lg shadow-[#5865F2]/25 transition-all cursor-pointer"
                   >
                     <ExternalLink className="w-3.5 h-3.5" />
-                    <span>Login with Discord</span>
+                    <span>Masuk dengan Discord</span>
                   </button>
                 )}
               </div>
@@ -2734,9 +2882,9 @@ export default function App() {
               {/* Discord Rich Presence Toggle */}
               <div className="pt-4 border-t border-slate-800 flex items-center justify-between gap-4">
                 <div className="space-y-0.5">
-                  <h4 className="text-xs font-bold text-slate-200">Discord Rich Presence (In-Game)</h4>
+                  <h4 className="text-xs font-bold text-slate-200">Status Aktivitas Discord</h4>
                   <p className="text-[11px] text-slate-400">
-                    Tampilkan status rute, truk/bus, dan kecepatan di profil Discord hanya saat ETS2 atau ATS sedang berjalan.
+                    Tampilkan rute, kendaraan, dan kecepatan di profil Discord saat ETS2 atau ATS sedang berjalan.
                   </p>
                 </div>
                 <button
@@ -2757,21 +2905,25 @@ export default function App() {
               </div>
             </div>
 
+            {/* PHONE CUSTOMIZATION & KEYBINDS */}
+            <PhoneCustomizationSection onNotify={notify} />
+
             {/* SYNC & UPDATE CARD */}
             <div className="p-6 rounded-2xl bg-slate-900/80 border border-slate-800 flex flex-wrap items-center justify-between gap-4">
               <div className="space-y-1">
-                <h4 className="text-sm font-bold text-white">Pembaruan & Sinkronisasi Plugin</h4>
+                <h4 className="text-sm font-bold text-white">Pembaruan Aplikasi &amp; Pelacak</h4>
                 <p className="text-xs text-slate-400">
-                  Periksa versi rilis terbaru Nismara Companion dan sinkronkan binary plugin NismaraTracker.dll.
+                  Periksa versi terbaru Nismara Companion dan perbarui pelacak dalam game Anda.
                 </p>
               </div>
 
               <div className="flex flex-wrap items-center gap-2.5">
                 <button
                   onClick={() =>
-                    invoke("open_logs_folder").catch((err) =>
-                      notify(`Gagal membuka folder log: ${err}`, true)
-                    )
+                    invoke("open_logs_folder").catch((err) => {
+                      console.warn("[OpenLogs] error:", err);
+                      notify("Gagal membuka folder catatan aplikasi.", true);
+                    })
                   }
                   className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-semibold flex items-center gap-1.5 transition-all cursor-pointer"
                 >
@@ -2784,7 +2936,7 @@ export default function App() {
                   className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-semibold flex items-center gap-1.5 transition-all cursor-pointer"
                 >
                   <FolderSync className="w-3.5 h-3.5 text-sky-400" />
-                  <span>Sinkronkan Plugin</span>
+                  <span>Perbarui Pelacak</span>
                 </button>
 
                 <button
@@ -2858,12 +3010,12 @@ export default function App() {
               <div className="text-sm text-slate-300 leading-relaxed whitespace-pre-line space-y-4 font-sans">
                 {extractBlockText(readingArticle.body) ||
                   readingArticle.seoDescription ||
-                  "Tidak ada konten rincian."}
+                  "Isi artikel tidak tersedia."}
               </div>
             </div>
 
             <div className="p-4 bg-slate-950/80 border-t border-slate-800 flex items-center justify-between text-xs text-slate-400">
-              <span>Publikasi resmi Nismara Group (Sanity CMS)</span>
+              <span>Publikasi resmi Nismara Group</span>
               {readingArticle.slug?.current && (
                 <button
                   onClick={() => {
@@ -2932,7 +3084,7 @@ export default function App() {
                   <Calendar className="w-3.5 h-3.5 text-slate-500" />
                   <span>
                     {formatNewsDate(selectedEventDetail.startDate || "")}
-                    {selectedEventDetail.endDate ? ` — ${formatNewsDate(selectedEventDetail.endDate)}` : ""}
+                    {selectedEventDetail.endDate ? ` - ${formatNewsDate(selectedEventDetail.endDate)}` : ""}
                   </span>
                 </div>
               </div>
@@ -3001,7 +3153,7 @@ export default function App() {
                       {copiedCouponCode === selectedEventDetail.couponCode ? (
                         <>
                           <Check className="w-4 h-4" />
-                          <span>Kode Tersalin!</span>
+                          <span>Kode Tersalin</span>
                         </>
                       ) : (
                         <>
@@ -3021,7 +3173,7 @@ export default function App() {
                     <div className="p-4 rounded-xl bg-slate-950/70 border border-slate-800 space-y-3">
                       <h4 className="text-xs font-bold text-amber-400 uppercase tracking-wider flex items-center gap-1.5">
                         <Sparkles className="w-3.5 h-3.5" />
-                        <span>Daftar Misi Quest</span>
+                        <span>Daftar Misi</span>
                       </h4>
                       <div className="space-y-2">
                         {selectedEventDetail.quests.map((q, idx) => (
@@ -3097,7 +3249,7 @@ export default function App() {
             </div>
 
             <p className="text-xs text-slate-300 leading-relaxed">
-              Versi baru Nismara Companion telah dirilis dengan peningkatan stabilitas dan fitur telemetri.
+              Versi terbaru Nismara Companion sudah tersedia dengan perbaikan dan peningkatan performa.
             </p>
 
             {downloadProgress && (
@@ -3115,7 +3267,7 @@ export default function App() {
                   />
                 </div>
                 <div className="flex justify-between text-[11px] text-slate-400 font-mono">
-                  <span>Mengunduh aset...</span>
+                  <span>Mengunduh pembaruan...</span>
                   <span>
                     {Math.round(downloadProgress.downloaded / 1024 / 1024)} MB
                     {downloadProgress.total > 0 ? ` / ${Math.round(downloadProgress.total / 1024 / 1024)} MB` : ""}
@@ -3174,7 +3326,7 @@ export default function App() {
               </p>
 
               <div className="p-3.5 rounded-xl bg-slate-950/70 border border-slate-800/80 flex items-center justify-between text-xs font-mono">
-                <span className="text-slate-400">Versi Klien:</span>
+                <span className="text-slate-400">Versi Aplikasi:</span>
                 <span className="text-sky-400 font-bold">v{APP_VERSION}</span>
               </div>
             </div>
@@ -3269,10 +3421,10 @@ export default function App() {
               />
               <span className="truncate">
                 {game.plugin_outdated
-                  ? "Update Plugin Tersedia"
+                  ? "Pembaruan Pelacak Tersedia"
                   : game.plugin_installed
-                  ? `Plugin NismaraTracker Aktif (v${APP_VERSION})`
-                  : "Plugin Telemetry Belum Terpasang"}
+                  ? `Pelacak Aktif (v${APP_VERSION})`
+                  : "Pelacak Belum Terpasang"}
               </span>
             </div>
           )}
@@ -3300,7 +3452,7 @@ export default function App() {
                 onClick={() => handleInstallPlugin(game.id)}
                 disabled={loadingAction === `install_${game.id}`}
                 className="py-3 px-3.5 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-emerald-300 font-semibold text-xs transition-all cursor-pointer shrink-0"
-                title="Sinkronkan plugin telemetry"
+                title="Pasang atau perbarui pelacak dalam game"
               >
                 <FolderSync className="w-4 h-4" />
               </button>
@@ -3338,7 +3490,7 @@ export default function App() {
               </div>
             ) : (
               <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-slate-950/75 border border-white/15 text-slate-200 text-[11px] font-medium backdrop-blur-md">
-                <span>{mpGames.length} Klien Siap</span>
+                <span>{mpGames.length} Launcher Siap</span>
               </div>
             )}
           </div>

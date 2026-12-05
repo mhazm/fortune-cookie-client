@@ -30,16 +30,16 @@ export const TelemetryApp: React.FC<Props> = ({ telemetry, onBack }) => {
   const rpmLimit = telemetry.max_rpm && telemetry.max_rpm > 500 ? telemetry.max_rpm : 2500;
   const rpmPct = Math.min(100, Math.max(0, (rpm / rpmLimit) * 100));
 
-  let rpmZoneLabel = 'IDLE';
+  let rpmZoneLabel = 'LANGSAM';
   let rpmZoneColor = '#94a3b8';
   if (rpmPct >= 82 || rpm >= 2050) {
-    rpmZoneLabel = 'REDLINE';
+    rpmZoneLabel = 'BATAS RPM';
     rpmZoneColor = '#f87171';
   } else if (rpm >= 1000 && rpm <= 1550) {
-    rpmZoneLabel = 'ECO PEAK';
+    rpmZoneLabel = 'HEMAT BBM';
     rpmZoneColor = '#34d399';
   } else if (rpm > 1550) {
-    rpmZoneLabel = 'HIGH POWER';
+    rpmZoneLabel = 'TENAGA TINGGI';
     rpmZoneColor = '#fbbf24';
   }
 
@@ -87,13 +87,13 @@ export const TelemetryApp: React.FC<Props> = ({ telemetry, onBack }) => {
   const maxWearPct = Math.max(wearEngine, wearTrans, wearCabin, wearChassis, wearWheels);
   const overallHealthPct = Math.max(0, Math.min(100, 100 - maxWearPct));
 
-  let healthStatus = 'KONDISI PRIMA';
+  let healthStatus = 'KONDISI BAIK';
   let healthColor = '#34d399';
   if (overallHealthPct < 70) {
-    healthStatus = 'PERLU SERVIS KRITIS!';
+    healthStatus = 'PERLU SERVIS SEGERA';
     healthColor = '#f87171';
   } else if (overallHealthPct < 90) {
-    healthStatus = 'TERDETEKSI KEAUSAN';
+    healthStatus = 'MULAI AUS';
     healthColor = '#fbbf24';
   }
 
@@ -102,7 +102,7 @@ export const TelemetryApp: React.FC<Props> = ({ telemetry, onBack }) => {
     ? telemetry.truck_brand && !telemetry.truck_name.toLowerCase().includes(telemetry.truck_brand.toLowerCase())
       ? `${telemetry.truck_brand} ${telemetry.truck_name}`
       : telemetry.truck_name
-    : telemetry.truck_brand || 'Standard Tractor';
+    : telemetry.truck_brand || 'Kendaraan';
 
   const airPsi = telemetry.brake_air_psi && telemetry.brake_air_psi > 0
     ? telemetry.brake_air_psi
@@ -152,10 +152,10 @@ export const TelemetryApp: React.FC<Props> = ({ telemetry, onBack }) => {
           }}
         >
           <ChevronLeft size={15} />
-          <span>Home</span>
+          <span>Beranda</span>
         </button>
         <span style={{ fontSize: 13.5, fontWeight: 700, color: '#ffffff', letterSpacing: '-0.01em' }}>
-          Telemetry Cockpit
+          Dasbor
         </span>
         <span
           className="tabular-nums"
@@ -173,7 +173,7 @@ export const TelemetryApp: React.FC<Props> = ({ telemetry, onBack }) => {
               : '1px solid rgba(255, 255, 255, 0.08)',
           }}
         >
-          {telemetry.engine_enabled ? 'IGN ON' : 'IGN OFF'}
+          {telemetry.engine_enabled ? 'MESIN NYALA' : 'MESIN MATI'}
         </span>
       </div>
 
@@ -190,7 +190,7 @@ export const TelemetryApp: React.FC<Props> = ({ telemetry, onBack }) => {
         }}
       >
         {(['cockpit', 'powertrain', 'diagnostik'] as const).map((t) => {
-          const label = t === 'cockpit' ? 'Cockpit' : t === 'powertrain' ? 'Powertrain' : 'Diagnostik';
+          const label = t === 'cockpit' ? 'Utama' : t === 'powertrain' ? 'Mesin' : 'Kondisi';
           const active = tab === t;
           return (
             <button
@@ -250,7 +250,7 @@ export const TelemetryApp: React.FC<Props> = ({ telemetry, onBack }) => {
                         letterSpacing: '0.06em',
                       }}
                     >
-                      DIGITAL CLUSTER
+                      PANEL KECEPATAN
                     </span>
                   </div>
 
@@ -258,7 +258,7 @@ export const TelemetryApp: React.FC<Props> = ({ telemetry, onBack }) => {
                     {speedLimit > 0 && (
                       <div
                         className="tabular-nums"
-                        title="Speed Limit"
+                        title="Batas Kecepatan"
                         style={{
                           minWidth: 26,
                           height: 22,
@@ -297,7 +297,7 @@ export const TelemetryApp: React.FC<Props> = ({ telemetry, onBack }) => {
                     >
                       {telemetry.cruise_control > 0
                         ? `CC ${Math.round(telemetry.cruise_control)} km/h`
-                        : 'CRUISE OFF'}
+                        : 'CRUISE MATI'}
                     </span>
                   </div>
                 </div>
@@ -320,7 +320,7 @@ export const TelemetryApp: React.FC<Props> = ({ telemetry, onBack }) => {
                     <div style={{ display: 'flex', flexDirection: 'column' }}>
                       <span style={{ fontSize: 12, fontWeight: 800, color: '#94a3b8' }}>KM/H</span>
                       {isOverLimit && (
-                        <span style={{ fontSize: 9, fontWeight: 800, color: '#f87171' }}>OVER LIMIT</span>
+                        <span style={{ fontSize: 9, fontWeight: 800, color: '#f87171' }}>MELEBIHI BATAS</span>
                       )}
                     </div>
                   </div>
@@ -347,7 +347,7 @@ export const TelemetryApp: React.FC<Props> = ({ telemetry, onBack }) => {
                     }}
                   >
                     <span style={{ fontSize: 8.5, fontWeight: 700, color: '#94a3b8', letterSpacing: '0.06em' }}>
-                      GEAR
+                      GIGI
                     </span>
                     <span
                       style={{
@@ -526,7 +526,7 @@ export const TelemetryApp: React.FC<Props> = ({ telemetry, onBack }) => {
                         letterSpacing: '0.06em',
                       }}
                     >
-                      NAVIGATION & GPS TELEMETRY
+                      NAVIGASI & GPS
                     </span>
                   </div>
                   <span
@@ -558,7 +558,7 @@ export const TelemetryApp: React.FC<Props> = ({ telemetry, onBack }) => {
                   >
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                       <span style={{ fontSize: 11.5, fontWeight: 700, color: '#ffffff' }}>
-                        {telemetry.city_src || 'Origin'} → {telemetry.city_dst || 'Destination'}
+                        {telemetry.city_src || 'Asal'} → {telemetry.city_dst || 'Tujuan'}
                       </span>
                       <span
                         className="tabular-nums"
@@ -568,7 +568,7 @@ export const TelemetryApp: React.FC<Props> = ({ telemetry, onBack }) => {
                       </span>
                     </div>
                     <div style={{ fontSize: 10.5, color: '#94a3b8' }}>
-                      Muatan: {telemetry.cargo || 'Cargo'} ({Math.round((telemetry.cargo_mass_kg || 0) / 1000)} T)
+                      Muatan: {telemetry.cargo || 'Muatan'} ({Math.round((telemetry.cargo_mass_kg || 0) / 1000)} T)
                     </div>
                   </div>
                 ) : (
@@ -586,7 +586,7 @@ export const TelemetryApp: React.FC<Props> = ({ telemetry, onBack }) => {
                     <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                       <Navigation size={13} color="#38bdf8" />
                       <span style={{ fontSize: 11.5, fontWeight: 700, color: '#e2e8f0' }}>
-                        Standby / Cab Free Roam
+                        Mode Bebas (Belum Ada Tugas)
                       </span>
                     </div>
                     <span style={{ fontSize: 10, fontWeight: 700, color: '#34d399' }}>
@@ -594,25 +594,6 @@ export const TelemetryApp: React.FC<Props> = ({ telemetry, onBack }) => {
                     </span>
                   </div>
                 )}
-
-                {/* World Coordinates */}
-                <div
-                  className="tabular-nums"
-                  style={{
-                    fontSize: 10,
-                    fontFamily: 'var(--font-mono)',
-                    color: '#94a3b8',
-                    display: 'flex',
-                    justifyContent: 'space-between',
-                    paddingTop: 2,
-                  }}
-                >
-                  <span>WORLD POS</span>
-                  <span style={{ color: '#cbd5e1', fontWeight: 600 }}>
-                    X: {Math.round(telemetry.pos_x || 0)} | Y: {Math.round(telemetry.pos_y || 0)} | Z:{' '}
-                    {Math.round(telemetry.pos_z || 0)}
-                  </span>
-                </div>
               </div>
             </>
           )}
@@ -661,7 +642,7 @@ export const TelemetryApp: React.FC<Props> = ({ telemetry, onBack }) => {
                         letterSpacing: '0.04em',
                       }}
                     >
-                      {hasMatchedFleet ? `ARMADA TERDAFTAR [${telemetry.fleet_number}]` : 'KENDARAAN SEWA / NON-FLEET'}
+                      {hasMatchedFleet ? `ARMADA TERDAFTAR [${telemetry.fleet_number}]` : 'KENDARAAN SEWA'}
                     </div>
                     <div
                       style={{
@@ -690,7 +671,7 @@ export const TelemetryApp: React.FC<Props> = ({ telemetry, onBack }) => {
                     flexShrink: 0,
                   }}
                 >
-                  {telemetry.engine_enabled ? 'RUNNING' : 'ENGINE OFF'}
+                  {telemetry.engine_enabled ? 'NYALA' : 'MATI'}
                 </span>
               </div>
 
@@ -731,7 +712,7 @@ export const TelemetryApp: React.FC<Props> = ({ telemetry, onBack }) => {
                         color: '#f87171',
                       }}
                     >
-                      ! LOW FUEL ({fuelPct}%)
+                      BBM RENDAH ({fuelPct}%)
                     </span>
                   ) : (
                     <span className="tabular-nums" style={{ fontSize: 11, fontWeight: 800, color: '#34d399' }}>
@@ -749,7 +730,7 @@ export const TelemetryApp: React.FC<Props> = ({ telemetry, onBack }) => {
                     <span style={{ fontSize: 11.5, color: '#94a3b8', fontWeight: 600 }}> / {fuelCap} Liter</span>
                   </div>
                   <span style={{ fontSize: 11, color: '#cbd5e1', fontWeight: 600 }}>
-                    Est. Range: <strong style={{ color: '#38bdf8' }}>{fuelRangeKm} km</strong>
+                    Perkiraan Jarak: <strong style={{ color: '#38bdf8' }}>{fuelRangeKm} km</strong>
                   </span>
                 </div>
 
@@ -792,33 +773,33 @@ export const TelemetryApp: React.FC<Props> = ({ telemetry, onBack }) => {
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
                 {[
                   {
-                    label: 'OIL TEMP',
+                    label: 'SUHU OLI',
                     value: `${Math.round(telemetry.oil_temperature || 0)} °C`,
-                    sub: `Press: ${(telemetry.oil_pressure || 0).toFixed(1)} bar`,
+                    sub: `Tekanan: ${(telemetry.oil_pressure || 0).toFixed(1)} bar`,
                     warn: (telemetry.oil_temperature || 0) > 115,
                     icon: Thermometer,
                     color: '#fbbf24',
                   },
                   {
-                    label: 'COOLANT TEMP',
+                    label: 'SUHU RADIATOR',
                     value: `${Math.round(telemetry.water_temperature || 0)} °C`,
-                    sub: (telemetry.water_temperature || 0) > 102 ? 'OVERHEAT!' : 'Suhu Normal',
+                    sub: (telemetry.water_temperature || 0) > 102 ? 'TERLALU PANAS' : 'Suhu Normal',
                     warn: (telemetry.water_temperature || 0) > 102,
                     icon: Thermometer,
                     color: '#38bdf8',
                   },
                   {
-                    label: 'BRAKE AIR',
+                    label: 'ANGIN REM',
                     value: `${Math.round(airPsi)} PSI`,
-                    sub: airPsi < 65 && airPsi > 0 ? 'TEKANAN RENDAH!' : 'Sistem Rem Aman',
+                    sub: airPsi < 65 && airPsi > 0 ? 'TEKANAN RENDAH' : 'Tekanan Aman',
                     warn: airPsi < 65 && airPsi > 0,
                     icon: Gauge,
                     color: '#34d399',
                   },
                   {
-                    label: 'BATTERY',
+                    label: 'AKI',
                     value: `${(telemetry.battery_voltage || 24.0).toFixed(1)} V`,
-                    sub: 'Sistem Kelistrikan 24V',
+                    sub: 'Kelistrikan 24V',
                     warn: (telemetry.battery_voltage || 24) < 22,
                     icon: Zap,
                     color: '#c084fc',
@@ -903,7 +884,7 @@ export const TelemetryApp: React.FC<Props> = ({ telemetry, onBack }) => {
                         letterSpacing: '0.05em',
                       }}
                     >
-                      STRUCTURAL HEALTH
+                      KONDISI KENDARAAN
                     </span>
                   </div>
                   <div style={{ fontSize: 13.5, fontWeight: 800, color: '#ffffff', marginTop: 3 }}>
@@ -949,16 +930,16 @@ export const TelemetryApp: React.FC<Props> = ({ telemetry, onBack }) => {
                       letterSpacing: '0.05em',
                     }}
                   >
-                    DIAGNOSTIK 5 KOMPONEN TRUK (IN-GAME WEAR)
+                    KONDISI KOMPONEN SAAT INI
                   </span>
                 </div>
 
                 {[
-                  { label: 'Mesin (Engine)', wear: wearEngine },
-                  { label: 'Transmisi (Gearbox)', wear: wearTrans },
-                  { label: 'Kabin (Cabin)', wear: wearCabin },
-                  { label: 'Sasis (Chassis)', wear: wearChassis },
-                  { label: 'Roda & Ban (Wheels)', wear: wearWheels },
+                  { label: 'Mesin', wear: wearEngine },
+                  { label: 'Transmisi', wear: wearTrans },
+                  { label: 'Kabin', wear: wearCabin },
+                  { label: 'Sasis', wear: wearChassis },
+                  { label: 'Roda & Ban', wear: wearWheels },
                 ].map((part) => {
                   const barColor =
                     part.wear > 15 ? '#ef4444' : part.wear > 5 ? '#fbbf24' : '#34d399';
@@ -975,7 +956,7 @@ export const TelemetryApp: React.FC<Props> = ({ telemetry, onBack }) => {
                       >
                         <span style={{ fontWeight: 600 }}>{part.label}</span>
                         <span className="tabular-nums" style={{ fontWeight: 800, color: barColor }}>
-                          {part.wear.toFixed(1)}% Wear
+                          {part.wear.toFixed(1)}% Aus
                         </span>
                       </div>
                       <div
@@ -1022,7 +1003,7 @@ export const TelemetryApp: React.FC<Props> = ({ telemetry, onBack }) => {
                       letterSpacing: '0.05em',
                     }}
                   >
-                    TRAILER & MUATAN KARGO
+                    TRAILER & MUATAN
                   </span>
                   <span
                     style={{
@@ -1036,7 +1017,7 @@ export const TelemetryApp: React.FC<Props> = ({ telemetry, onBack }) => {
                       color: telemetry.trailer_connected ? '#34d399' : '#94a3b8',
                     }}
                   >
-                    {telemetry.trailer_connected ? 'TRAILER ATTACHED' : 'NO TRAILER'}
+                    {telemetry.trailer_connected ? 'TERPASANG' : 'TANPA TRAILER'}
                   </span>
                 </div>
 

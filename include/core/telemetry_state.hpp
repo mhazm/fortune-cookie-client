@@ -196,6 +196,25 @@ struct RoutePoint {
 };
 
 /**
+ * @brief Recorded trip incident event (`collision` or `fined`) matching
+ *        MongoDB `jobhistories.incidents[]` and website `IncidentLogs.tsx`.
+ */
+struct JobIncidentEvent {
+    std::string event_type{};  // "collision" | "fined"
+    std::string created_at{};  // ISO-8601 UTC timestamp
+    int32_t x{0};
+    int32_t z{0};
+    // Collision damage breakdown (% delta)
+    float total_damage_diff{0.0f};
+    float chassis_damage{0.0f};
+    float trailers_damage{0.0f};
+    float cargo_damage{0.0f};
+    // Fine attributes
+    std::string offence{};
+    int64_t fine_amount{0};
+};
+
+/**
  * @brief Normalized Coach / Bus stop entry matching MongoDB `jobhistories.stops[]`
  *        plus per-stop schedule punctuality & satisfaction metrics.
  */
@@ -357,6 +376,9 @@ struct TelemetrySnapshot {
 
     // Live Job Session Tracking for `nismara-tracker-server` (`jobhistories`)
     std::string active_job_db_id{};         // Auto-incremented jobId ("1", "2", ...) from server
+    std::string active_client_job_uuid{};   // Local-first unique UUID v4 for idempotent sync
+    bool is_offline_mode{false};            // True when last server sync failed / waiting reconnect
+    int32_t pending_offline_jobs_count{0};  // Count of .nsmjob files waiting in pending_jobs/
     double active_job_locked_price{1.5};    // Locked cargo price (NC/km)
     bool active_job_is_special{false};      // True if matched VTC Special Contract
     std::string active_job_sync_status{"Ready"};
@@ -366,6 +388,7 @@ struct TelemetrySnapshot {
     float job_fuel_consumed_liters{0.0f};
     float job_max_speed_kmh{0.0f};
     std::vector< std::pair<std::string, int64_t> > job_fines{}; // (offence, amount)
+    std::vector<JobIncidentEvent> job_incidents{};              // Collision & fined incidents (max 200)
 
     // Checkpoint & Multi-Session Trip Progress
     float job_resumed_driven_distance_km{0.0f};
@@ -457,9 +480,9 @@ struct TelemetrySnapshot {
     int32_t last_receipt_stars_distance{0};
     int32_t last_receipt_stars_mass{0};
     int32_t last_receipt_stars_damage{0};
-    int32_t last_receipt_stars_fuel{0};
+    float last_receipt_stars_fuel{0.0f};
     int32_t last_receipt_stars_fines{0};
-    int32_t last_receipt_stars_total{0};
+    float last_receipt_stars_total{0.0f};
     std::string last_receipt_disqualify_reason{};
     std::string last_receipt_job_category{"truck"};
     float last_receipt_passenger_satisfaction{0.0f};

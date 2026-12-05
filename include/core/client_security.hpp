@@ -52,4 +52,37 @@ std::wstring BuildSignedHeadersW(
     const std::vector<std::pair<std::string, std::string>>& extra_headers = {},
     const std::string& active_game = "");
 
+/**
+ * @brief Computes lowercase SHA-256 hex digest of UTF-8 input string.
+ */
+std::string ComputeSha256Hex(const std::string& input);
+
+/**
+ * @brief Computes lowercase HMAC-SHA256 hex digest using the shared compiled client HMAC key.
+ */
+std::string ComputeClientHmacHex(const std::string& message);
+
+/**
+ * @brief Generates a random RFC 4122 UUID v4 string (lowercase).
+ */
+std::string GenerateUuidV4();
+
+/**
+ * @brief Encrypts and authenticates a UTF-8 JSON payload into a cross-OS `NSMJOB1:<base64>`
+ *        container using SHA-256 CTR + Encrypt-then-MAC (HMAC-SHA256) derived from
+ *        `(compiled_hmac_key, driver_token)`.
+ */
+bool SealJobVaultBlob(
+    const std::string& plaintext_utf8,
+    const std::string& driver_token,
+    std::string& out_sealed);
+
+/**
+ * @brief Verifies MAC (constant-time) and decrypts an `NSMJOB1:<base64>` vault container.
+ */
+bool UnsealJobVaultBlob(
+    const std::string& sealed,
+    const std::string& driver_token,
+    std::string& out_plaintext_utf8);
+
 } // namespace nismara::core::security

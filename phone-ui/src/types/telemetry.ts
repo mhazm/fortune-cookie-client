@@ -125,12 +125,16 @@ export interface TelemetryData {
   job_market?: string;
   is_special_job?: boolean;
   active_job_db_id?: string;
+  active_client_job_uuid?: string;
+  is_offline_mode?: boolean;
+  pending_offline_jobs_count?: number;
   active_job_locked_price?: number;
   active_job_sync_status?: string;
   checkpoint_status?: string;
   job_fuel_consumed_liters?: number;
   job_max_speed_kmh?: number;
   job_fines_count?: number;
+  job_incidents_count?: number;
   job_accum_vehicle_damage?: number;
   job_accum_trailer_damage?: number;
   job_accum_cargo_damage?: number;
@@ -250,6 +254,18 @@ export interface TelemetryData {
 
   auto_lock_on_close?: boolean;
   phone_frame_color?: number;
+  lockscreen_wallpaper?: string;
+  homescreen_wallpaper?: string;
+  custom_wallpapers?: string[];
+  wallpaper_downloading?: boolean;
+  wallpaper_status_message?: string;
+  toggle_hotkey_vk?: number;
+  toggle_hotkey_mod?: number;
+  toggle_hotkey_label?: string;
+  toggle_controller_bind?: string;
+  toggle_controller_label?: string;
+  keyboard_capture_active?: boolean;
+  controller_capture_active?: boolean;
   driver_token?: string;
   api_base_url?: string;
   plugin_version?: string;

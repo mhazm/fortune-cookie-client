@@ -240,7 +240,7 @@ export const DynamicIsland: React.FC<Props> = ({ telemetry, screenState, activeA
               >
                 {hasMatchedFleet
                   ? `[${telemetry.fleet_number}] ${speedKmh} km/h [${gearText}]`
-                  : `LIVE: ${speedKmh} km/h [${gearText}]`}
+                  : `${speedKmh} km/h [${gearText}]`}
               </div>
 
               {/* Line 2: Route Destination OR Fuel & RPM */}
@@ -261,15 +261,15 @@ export const DynamicIsland: React.FC<Props> = ({ telemetry, screenState, activeA
                 }}
               >
                 {(telemetry.invalid_speed_continuous_sec || 0) > 0.2 ? (
-                  `⚠ >180 km/h (${Math.max(0, (telemetry.invalid_grace_limit_sec || 10) - (telemetry.invalid_speed_continuous_sec || 0)).toFixed(0)}s)`
+                  `>180 km/h (${Math.max(0, (telemetry.invalid_grace_limit_sec || 10) - (telemetry.invalid_speed_continuous_sec || 0)).toFixed(0)} dtk)`
                 ) : (telemetry.overspeed_continuous_sec || 0) > 0.2 ? (
-                  `⏱ Cooldown: ${Math.max(0, (telemetry.speed_grace_limit_sec || 20) - (telemetry.overspeed_continuous_sec || 0)).toFixed(0)}s`
+                  `Pelankan laju (${Math.max(0, (telemetry.speed_grace_limit_sec || 20) - (telemetry.overspeed_continuous_sec || 0)).toFixed(0)} dtk)`
                 ) : telemetry.job_active ? (
                   telemetry.job_category === 'coach'
-                    ? `Halte ${Math.min((telemetry.coach_current_stage || 0) + 1, telemetry.coach_stages_count || 1)}/${telemetry.coach_stages_count || 1} • ${Math.round(telemetry.coach_satisfaction ?? 100)}% Sat`
-                    : `-> ${telemetry.city_dst || 'Destination'} (${Math.round(telemetry.nav_distance_km || 0)} km)`
+                    ? `Halte ${Math.min((telemetry.coach_current_stage || 0) + 1, telemetry.coach_stages_count || 1)}/${telemetry.coach_stages_count || 1} • Puas ${Math.round(telemetry.coach_satisfaction ?? 100)}%`
+                    : `Ke ${telemetry.city_dst || 'Tujuan'} (${Math.round(telemetry.nav_distance_km || 0)} km)`
                 ) : (
-                  `Fuel: ${fuelPct}%  |  ${Math.round(telemetry.rpm || 0)} RPM`
+                  `BBM ${fuelPct}% | ${Math.round(telemetry.rpm || 0)} RPM`
                 )}
               </div>
             </div>

@@ -3,6 +3,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+mod customization;
+mod job_sync;
 mod security;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -906,6 +908,12 @@ fn detect_truckersmp(custom_path_opt: Option<&str>) -> GameInfo {
                 if candidate.exists() {
                     installed = true;
                     exe_path = candidate;
+                } else {
+                    let legacy_candidate = p.join("Launcher.exe");
+                    if legacy_candidate.exists() {
+                        installed = true;
+                        exe_path = legacy_candidate;
+                    }
                 }
             }
         }
@@ -943,10 +951,15 @@ fn detect_truckersmp(custom_path_opt: Option<&str>) -> GameInfo {
     if !installed {
         if let Some(home) = get_home_dir() {
             let candidates = [
+                home.join("AppData").join("Local").join("TruckersMP").join("TruckersMP-Launcher.exe"),
                 home.join("AppData").join("Local").join("TruckersMP Launcher").join("TruckersMP-Launcher.exe"),
+                home.join("AppData").join("Local").join("Programs").join("TruckersMP").join("TruckersMP-Launcher.exe"),
                 home.join("AppData").join("Local").join("Programs").join("TruckersMP Launcher").join("TruckersMP-Launcher.exe"),
+                home.join("AppData").join("Roaming").join("TruckersMP").join("TruckersMP-Launcher.exe"),
+                PathBuf::from("C:\\Program Files\\TruckersMP\\TruckersMP-Launcher.exe"),
                 PathBuf::from("C:\\Program Files\\TruckersMP Launcher\\TruckersMP-Launcher.exe"),
                 PathBuf::from("C:\\Program Files (x86)\\TruckersMP Launcher\\TruckersMP-Launcher.exe"),
+                PathBuf::from("C:\\ProgramData\\TruckersMP\\TruckersMP-Launcher.exe"),
             ];
             for cand in &candidates {
                 if cand.exists() {
@@ -1184,65 +1197,20 @@ fn read_kv_config(path: &Path) -> BTreeMap<String, String> {
     map
 }
 
-fn write_clean_kv_config(path: &Path, rpc_override: Option<bool>) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Gagal membuat folder konfigurasi {:?}: {}", parent, e))?;
-        let wallpapers = parent.join("wallpapers");
-        let _ = fs::create_dir_all(wallpapers);
-    }
-
-    // Preserve only non-sensitive UI preferences (never persist driver_token or api_base_url plaintext)
-    let existing = read_kv_config(path);
-
-    let steam_id = existing.get("steam_id").cloned().unwrap_or_default();
-    let hotkey = existing
-        .get("toggle_hotkey_vk")
-        .cloned()
-        .unwrap_or_else(|| "122".to_string());
-    let start_vis = existing
-        .get("overlay_start_visible")
-        .cloned()
-        .unwrap_or_else(|| "0".to_string());
-    let lock_wall = existing
-        .get("lockscreen_wallpaper")
-        .cloned()
-        .unwrap_or_else(|| "preset:ultramarine".to_string());
-    let home_wall = existing
-        .get("homescreen_wallpaper")
-        .cloned()
-        .unwrap_or_else(|| "preset:midnight".to_string());
-    let frame_col = existing
-        .get("phone_frame_color")
-        .cloned()
-        .unwrap_or_else(|| "0".to_string());
-    let auto_lock = existing
-        .get("auto_lock_on_close")
-        .cloned()
-        .unwrap_or_else(|| "1".to_string());
-    let pos_x = existing
-        .get("phone_pos_x")
-        .cloned()
-        .unwrap_or_else(|| "-1".to_string());
-    let pos_y = existing
-        .get("phone_pos_y")
-        .cloned()
-        .unwrap_or_else(|| "-1".to_string());
-    let discord_rpc = match rpc_override {
-        Some(true) => "1".to_string(),
-        Some(false) => "0".to_string(),
-        None => existing
-            .get("discord_rpc_enabled")
+fn serialize_clean_kv_config(existing: &BTreeMap<String, String>) -> String {
+    let get = |key: &str, default: &str| -> String {
+        existing
+            .get(key)
             .cloned()
-            .unwrap_or_else(|| "1".to_string()),
+            .unwrap_or_else(|| default.to_string())
     };
-    let ets2_home_dir = existing.get("ets2_home_dir").cloned().unwrap_or_default();
-    let ats_home_dir = existing.get("ats_home_dir").cloned().unwrap_or_default();
-
-    let serialized = format!(
-        "# Nismara OS iPhone 16 Simulation Unit Configuration\n\
+    format!(
+        "# Nismara Companion Configuration\n\
          steam_id={}\n\
          toggle_hotkey_vk={}\n\
+         toggle_hotkey_mod={}\n\
+         toggle_controller_bind={}\n\
+         toggle_controller_label={}\n\
          overlay_start_visible={}\n\
          lockscreen_wallpaper={}\n\
          homescreen_wallpaper={}\n\
@@ -1253,22 +1221,51 @@ fn write_clean_kv_config(path: &Path, rpc_override: Option<bool>) -> Result<(), 
          discord_rpc_enabled={}\n\
          ets2_home_dir={}\n\
          ats_home_dir={}\n",
-        steam_id,
-        hotkey,
-        start_vis,
-        lock_wall,
-        home_wall,
-        frame_col,
-        auto_lock,
-        pos_x,
-        pos_y,
-        discord_rpc,
-        ets2_home_dir,
-        ats_home_dir
-    );
+        get("steam_id", ""),
+        get("toggle_hotkey_vk", "122"),
+        get("toggle_hotkey_mod", "0"),
+        get("toggle_controller_bind", ""),
+        get("toggle_controller_label", ""),
+        get("overlay_start_visible", "0"),
+        get("lockscreen_wallpaper", "preset:ultramarine"),
+        get("homescreen_wallpaper", "preset:midnight"),
+        get("phone_frame_color", "0"),
+        get("auto_lock_on_close", "1"),
+        get("phone_pos_x", "-1"),
+        get("phone_pos_y", "-1"),
+        get("discord_rpc_enabled", "1"),
+        get("ets2_home_dir", ""),
+        get("ats_home_dir", "")
+    )
+}
 
-    fs::write(path, serialized)
-        .map_err(|e| format!("Gagal menyimpan {:?}: {}", path, e))
+fn write_clean_kv_config(path: &Path, rpc_override: Option<bool>) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Gagal membuat folder konfigurasi {:?}: {}", parent, e))?;
+        let wallpapers = parent.join("wallpapers");
+        let _ = fs::create_dir_all(wallpapers);
+    }
+
+    let mut existing = read_kv_config(path);
+    if let Some(rpc) = rpc_override {
+        existing.insert(
+            "discord_rpc_enabled".to_string(),
+            if rpc { "1" } else { "0" }.to_string(),
+        );
+    }
+    let serialized = serialize_clean_kv_config(&existing);
+    fs::write(path, serialized).map_err(|e| format!("Gagal menyimpan {:?}: {}", path, e))
+}
+
+fn update_companion_config_kv<F: FnOnce(&mut BTreeMap<String, String>)>(mutate: F) -> Result<(), String> {
+    let data_dir = get_companion_data_dir();
+    let cfg_path = data_dir.join("config.dat");
+    let _ = fs::create_dir_all(data_dir.join("wallpapers"));
+    let mut kv = read_kv_config(&cfg_path);
+    mutate(&mut kv);
+    let serialized = serialize_clean_kv_config(&kv);
+    fs::write(&cfg_path, serialized).map_err(|e| format!("Gagal menyimpan konfigurasi: {}", e))
 }
 
 #[derive(Serialize)]
@@ -1316,45 +1313,12 @@ fn get_game_home_dirs() -> GameHomeDirsPayload {
 
 #[tauri::command]
 fn save_game_home_dirs(ets2_home_dir: String, ats_home_dir: String) -> Result<GameHomeDirsPayload, String> {
-    let cfg_path = get_companion_data_dir().join("config.dat");
-    let mut existing = read_kv_config(&cfg_path);
-    existing.insert("ets2_home_dir".to_string(), ets2_home_dir.trim().to_string());
-    existing.insert("ats_home_dir".to_string(), ats_home_dir.trim().to_string());
-
-    let steam_id = existing.get("steam_id").cloned().unwrap_or_default();
-    let hotkey = existing.get("toggle_hotkey_vk").cloned().unwrap_or_else(|| "122".to_string());
-    let start_vis = existing.get("overlay_start_visible").cloned().unwrap_or_else(|| "0".to_string());
-    let lock_wall = existing.get("lockscreen_wallpaper").cloned().unwrap_or_else(|| "preset:ultramarine".to_string());
-    let home_wall = existing.get("homescreen_wallpaper").cloned().unwrap_or_else(|| "preset:midnight".to_string());
-    let frame_col = existing.get("phone_frame_color").cloned().unwrap_or_else(|| "0".to_string());
-    let auto_lock = existing.get("auto_lock_on_close").cloned().unwrap_or_else(|| "1".to_string());
-    let pos_x = existing.get("phone_pos_x").cloned().unwrap_or_else(|| "-1".to_string());
-    let pos_y = existing.get("phone_pos_y").cloned().unwrap_or_else(|| "-1".to_string());
-    let discord_rpc = existing.get("discord_rpc_enabled").cloned().unwrap_or_else(|| "1".to_string());
-    let ets2_h = existing.get("ets2_home_dir").cloned().unwrap_or_default();
-    let ats_h = existing.get("ats_home_dir").cloned().unwrap_or_default();
-
-    let serialized = format!(
-        "# Nismara OS iPhone 16 Simulation Unit Configuration\n\
-         steam_id={}\n\
-         toggle_hotkey_vk={}\n\
-         overlay_start_visible={}\n\
-         lockscreen_wallpaper={}\n\
-         homescreen_wallpaper={}\n\
-         phone_frame_color={}\n\
-         auto_lock_on_close={}\n\
-         phone_pos_x={}\n\
-         phone_pos_y={}\n\
-         discord_rpc_enabled={}\n\
-         ets2_home_dir={}\n\
-         ats_home_dir={}\n",
-        steam_id, hotkey, start_vis, lock_wall, home_wall, frame_col, auto_lock, pos_x, pos_y, discord_rpc, ets2_h, ats_h
-    );
-
-    if let Some(parent) = cfg_path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    fs::write(&cfg_path, serialized).map_err(|e| format!("Gagal menyimpan Game Home Directory: {}", e))?;
+    let ets2_h = ets2_home_dir.trim().to_string();
+    let ats_h = ats_home_dir.trim().to_string();
+    update_companion_config_kv(|kv| {
+        kv.insert("ets2_home_dir".to_string(), ets2_h.clone());
+        kv.insert("ats_home_dir".to_string(), ats_h.clone());
+    })?;
     companion_log(
         "INFO ",
         &format!(
@@ -2191,6 +2155,15 @@ fn quit_app(app: tauri::AppHandle) {
 }
 
 #[tauri::command]
+fn prepare_for_update(allow: bool) {
+    ALLOW_APP_EXIT.store(allow, Ordering::SeqCst);
+    if allow {
+        set_windows_efficiency_mode(false);
+        companion_log("INFO ", "Auto-updater unlocked app exit for update installation.");
+    }
+}
+
+#[tauri::command]
 fn launch_client(client_id: String, custom_path: Option<String>, window: tauri::WebviewWindow) -> Result<String, String> {
     match client_id.as_str() {
         "ets2" => {
@@ -2260,6 +2233,213 @@ fn launch_client(client_id: String, custom_path: Option<String>, window: tauri::
 }
 
 #[tauri::command]
+async fn get_pending_offline_jobs() -> Result<Vec<job_sync::PendingOfflineJobSummary>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let data_dir = get_companion_data_dir();
+        let token = resolve_driver_token_with_migration();
+        job_sync::list_pending_offline_jobs(&data_dir, &token)
+    })
+    .await
+    .map_err(|e| format!("Task join error: {}", e))
+}
+
+#[tauri::command]
+async fn sync_pending_offline_jobs() -> Result<job_sync::OfflineSyncReport, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let data_dir = get_companion_data_dir();
+        let token = resolve_driver_token_with_migration();
+        let game_running = is_process_running("eurotrucks2") || is_process_running("amtrucks");
+        let report = job_sync::sync_pending_offline_jobs(
+            &data_dir,
+            &token,
+            env!("CARGO_PKG_VERSION"),
+            false, // Manual click still guarded by Global\NismaraOutboxSyncLock
+            game_running,
+        );
+        if report.synced > 0 {
+            companion_log(
+                "INFO ",
+                &format!(
+                    "Manual offline job sync completed: synced={}, failed={}, quarantined={}, remaining={}",
+                    report.synced, report.failed, report.quarantined, report.remaining
+                ),
+            );
+        }
+        report
+    })
+    .await
+    .map_err(|e| format!("Task join error: {}", e))
+}
+
+#[tauri::command]
+fn get_phone_customization() -> customization::PhoneCustomizationState {
+    let data_dir = get_companion_data_dir();
+    let kv = read_kv_config(&data_dir.join("config.dat"));
+    customization::build_customization_state(&data_dir, &kv)
+}
+
+#[tauri::command]
+fn set_phone_wallpaper(
+    target: String,
+    spec: String,
+) -> Result<customization::PhoneCustomizationState, String> {
+    let clean_spec = spec.trim().to_string();
+    if clean_spec.is_empty() {
+        return Err("Wallpaper tidak valid.".to_string());
+    }
+    if !clean_spec.starts_with("preset:") && !customization::is_safe_wallpaper_filename(&clean_spec) {
+        return Err("Nama file wallpaper tidak valid.".to_string());
+    }
+    update_companion_config_kv(|kv| {
+        if target == "both" || target == "lock" {
+            kv.insert("lockscreen_wallpaper".to_string(), clean_spec.clone());
+        }
+        if target == "both" || target == "home" {
+            kv.insert("homescreen_wallpaper".to_string(), clean_spec.clone());
+        }
+    })?;
+    Ok(get_phone_customization())
+}
+
+#[tauri::command]
+fn import_wallpaper_dialog(
+    target: String,
+) -> Result<Option<customization::PhoneCustomizationState>, String> {
+    let picked = rfd::FileDialog::new()
+        .set_title("Pilih Foto Wallpaper Companion Phone")
+        .add_filter("Gambar (PNG, JPG, WebP)", &["png", "jpg", "jpeg", "webp"])
+        .pick_file();
+    let Some(src_path) = picked else {
+        return Ok(None);
+    };
+    let data_dir = get_companion_data_dir();
+    let filename = customization::import_wallpaper_from_file(&data_dir, &src_path)?;
+    update_companion_config_kv(|kv| {
+        if target == "both" || target == "lock" {
+            kv.insert("lockscreen_wallpaper".to_string(), filename.clone());
+        }
+        if target == "both" || target == "home" {
+            kv.insert("homescreen_wallpaper".to_string(), filename.clone());
+        }
+    })?;
+    companion_log("INFO ", &format!("Imported custom wallpaper: {}", filename));
+    Ok(Some(get_phone_customization()))
+}
+
+#[tauri::command]
+async fn download_wallpaper_url(
+    url: String,
+    target: String,
+) -> Result<customization::PhoneCustomizationState, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let data_dir = get_companion_data_dir();
+        let filename = customization::download_wallpaper_from_https_url(&data_dir, &url)?;
+        update_companion_config_kv(|kv| {
+            if target == "both" || target == "lock" {
+                kv.insert("lockscreen_wallpaper".to_string(), filename.clone());
+            }
+            if target == "both" || target == "home" {
+                kv.insert("homescreen_wallpaper".to_string(), filename.clone());
+            }
+        })?;
+        companion_log("INFO ", &format!("Downloaded custom wallpaper from URL: {}", filename));
+        Ok(get_phone_customization())
+    })
+    .await
+    .map_err(|_| "Gagal mengunduh wallpaper.".to_string())?
+}
+
+#[tauri::command]
+fn delete_custom_wallpaper(
+    filename: String,
+) -> Result<customization::PhoneCustomizationState, String> {
+    if !customization::is_safe_wallpaper_filename(&filename) {
+        return Err("Nama file wallpaper tidak valid.".to_string());
+    }
+    let data_dir = get_companion_data_dir();
+    let target_file = data_dir.join("wallpapers").join(&filename);
+    if target_file.exists() {
+        let _ = fs::remove_file(&target_file);
+    }
+    update_companion_config_kv(|kv| {
+        if kv.get("lockscreen_wallpaper").map(|s| s.as_str()) == Some(filename.as_str()) {
+            kv.insert("lockscreen_wallpaper".to_string(), "preset:ultramarine".to_string());
+        }
+        if kv.get("homescreen_wallpaper").map(|s| s.as_str()) == Some(filename.as_str()) {
+            kv.insert("homescreen_wallpaper".to_string(), "preset:midnight".to_string());
+        }
+    })?;
+    Ok(get_phone_customization())
+}
+
+#[tauri::command]
+async fn list_game_screenshots() -> Result<Vec<customization::GameScreenshotItem>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let ets2_home = get_primary_game_user_dir("ets2");
+        let ats_home = get_primary_game_user_dir("ats");
+        Ok(customization::list_recent_game_screenshots(&ets2_home, &ats_home))
+    })
+    .await
+    .map_err(|_| "Gagal memuat daftar screenshot game.".to_string())?
+}
+
+#[tauri::command]
+fn import_game_screenshot(
+    path: String,
+    target: String,
+) -> Result<customization::PhoneCustomizationState, String> {
+    let src = PathBuf::from(path.trim());
+    let data_dir = get_companion_data_dir();
+    let filename = customization::import_wallpaper_from_file(&data_dir, &src)?;
+    update_companion_config_kv(|kv| {
+        if target == "both" || target == "lock" {
+            kv.insert("lockscreen_wallpaper".to_string(), filename.clone());
+        }
+        if target == "both" || target == "home" {
+            kv.insert("homescreen_wallpaper".to_string(), filename.clone());
+        }
+    })?;
+    Ok(get_phone_customization())
+}
+
+#[tauri::command]
+fn save_keybind_settings(
+    hotkey_vk: i32,
+    hotkey_mod: i32,
+    controller_bind: String,
+    controller_label: String,
+) -> Result<customization::PhoneCustomizationState, String> {
+    let safe_vk = if hotkey_vk > 0 && hotkey_vk < 256 { hotkey_vk } else { 122 };
+    let safe_mod = hotkey_mod & 0x7;
+    update_companion_config_kv(|kv| {
+        kv.insert("toggle_hotkey_vk".to_string(), safe_vk.to_string());
+        kv.insert("toggle_hotkey_mod".to_string(), safe_mod.to_string());
+        kv.insert("toggle_controller_bind".to_string(), controller_bind.trim().to_string());
+        kv.insert("toggle_controller_label".to_string(), controller_label.trim().to_string());
+    })?;
+    companion_log(
+        "INFO ",
+        &format!(
+            "Updated keybinds -> vk={} mod={} controller='{}'",
+            safe_vk,
+            safe_mod,
+            controller_label.trim()
+        ),
+    );
+    Ok(get_phone_customization())
+}
+
+#[tauri::command]
+async fn capture_controller_button(
+    timeout_ms: Option<u64>,
+) -> Result<customization::CapturedControllerBind, String> {
+    let ms = timeout_ms.unwrap_or(6000);
+    tauri::async_runtime::spawn_blocking(move || customization::capture_controller_button_blocking(ms))
+        .await
+        .map_err(|_| "Gagal merekam tombol controller.".to_string())?
+}
+
+#[tauri::command]
 fn launch_game(game_id: String, window: tauri::WebviewWindow) -> Result<String, String> {
     launch_client(game_id, None, window)
 }
@@ -2267,18 +2447,68 @@ fn launch_game(game_id: String, window: tauri::WebviewWindow) -> Result<String, 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     install_panic_crash_logger();
-    cleanup_stale_up_directory();
-    migrate_legacy_documents_storage();
-    log_startup_diagnostics();
 
-    let gatekeeper_guard = create_companion_gatekeeper();
+    let mut builder = tauri::Builder::default();
 
-    tauri::Builder::default()
+    #[cfg(desktop)]
+    {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            companion_log(
+                "INFO ",
+                "Second instance detected -> waking existing Nismara Companion window.",
+            );
+            open_or_restore_main_window(app);
+        }));
+    }
+
+    builder
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
+            // Run primary-instance startup tasks ONLY after single-instance plugin confirms
+            // this is the primary process (prevents duplicate instances from touching lockfiles/logs).
+            cleanup_stale_up_directory();
+            migrate_legacy_documents_storage();
+            log_startup_diagnostics();
+
+            let gatekeeper_guard = create_companion_gatekeeper();
             app.manage(gatekeeper_guard);
+
+            // Background Offline Outbox Auto-Sync (60s interval, 0% CPU & 0 HTTP when pending_jobs/ is empty,
+            // works seamlessly even in Ultra-Low-Power Tray Mode while skipping while ETS2/ATS is running)
+            std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_secs(10));
+                loop {
+                    let data_dir = get_companion_data_dir();
+                    if job_sync::count_pending_outbox_files(&data_dir) > 0 {
+                        let game_running =
+                            is_process_running("eurotrucks2") || is_process_running("amtrucks");
+                        if !game_running {
+                            let token = resolve_driver_token_with_migration();
+                            if !token.is_empty() {
+                                let report = job_sync::sync_pending_offline_jobs(
+                                    &data_dir,
+                                    &token,
+                                    env!("CARGO_PKG_VERSION"),
+                                    true,
+                                    false,
+                                );
+                                if report.synced > 0 || report.quarantined > 0 {
+                                    companion_log(
+                                        "INFO ",
+                                        &format!(
+                                            "Background offline job sync: synced={}, failed={}, quarantined={}, remaining={}",
+                                            report.synced, report.failed, report.quarantined, report.remaining
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    std::thread::sleep(Duration::from_secs(60));
+                }
+            });
 
             let show_i = MenuItem::with_id(app, "show", "Buka Dashboard", true, None::<&str>)?;
             let portal_i = MenuItem::with_id(app, "portal", "Portal Web Driver", true, None::<&str>)?;
@@ -2388,7 +2618,19 @@ pub fn run() {
             hide_to_tray,
             show_window,
             minimize_window,
-            quit_app
+            quit_app,
+            prepare_for_update,
+            get_pending_offline_jobs,
+            sync_pending_offline_jobs,
+            get_phone_customization,
+            set_phone_wallpaper,
+            import_wallpaper_dialog,
+            download_wallpaper_url,
+            delete_custom_wallpaper,
+            list_game_screenshots,
+            import_game_screenshot,
+            save_keybind_settings,
+            capture_controller_button
         ])
         .build(tauri::generate_context!())
         .expect("error while building Nismara Companion")

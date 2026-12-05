@@ -5,34 +5,58 @@
 #include "core/profile_validator.hpp"
 #include "core/server_detector.hpp"
 #include "core/discord_rpc.hpp"
+#include "core/local_job_vault.hpp"
 #include "core/logger.hpp"
 #include "core/telemetry_state.hpp"
 #include "hooks/dx11_hook.hpp"
+#include "hooks/controller_hotkey.hpp"
 #include "ui/tablet_gui.hpp"
 
 #include <windows.h>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <mutex>
+#include <thread>
 
 namespace {
 
 scs_log_t g_game_log = nullptr;
+std::string g_last_logged_hc_summary;
 
 void LogToGame(const scs_log_type_t type, const char* format, ...) {
-    if (!g_game_log) {
-        return;
-    }
     char buffer[1024] = {0};
     va_list args;
     va_start(args, format);
     vsnprintf_s(buffer, sizeof(buffer), _TRUNCATE, format, args);
     va_end(args);
-    g_game_log(type, buffer);
+
+    if (g_game_log) {
+        g_game_log(type, buffer);
+    }
+
+    // Mirror all plugin messages into %LOCALAPPDATA%\Nismara Companion\logs\plugin_<game>.log
+    try {
+        std::string msg(buffer);
+        constexpr const char* kPrefix = "[NismaraTracker] ";
+        if (msg.rfind(kPrefix, 0) == 0) {
+            msg.erase(0, std::strlen(kPrefix));
+        }
+        auto& logger = nismara::core::Logger::Instance();
+        if (type == SCS_LOG_TYPE_error) {
+            logger.Error("GAME", msg);
+        } else if (type == SCS_LOG_TYPE_warning) {
+            logger.Warn("GAME", msg);
+        } else {
+            logger.Info("GAME", msg);
+        }
+    } catch (...) {}
 }
 
 const scs_named_value_t* FindNamedAttr(
@@ -117,6 +141,331 @@ std::string FormatUtcTimestampNow() {
     char buf[32] = {0};
     std::strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &utc_tm);
     return std::string(buf);
+}
+
+std::string FormatIsoUtcNow() {
+    std::time_t now_t = std::time(nullptr);
+    std::tm utc_tm{};
+    gmtime_s(&utc_tm, &now_t);
+    char buf[32] = {0};
+    std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", &utc_tm);
+    return std::string(buf);
+}
+
+// ============================================================================
+// Collision Incident Debounce Aggregator (1.5s window)
+// ============================================================================
+struct PendingCollisionBucket {
+    bool active{false};
+    std::chrono::steady_clock::time_point last_hit_time{};
+    float chassis_delta_pct{0.0f};
+    float trailer_delta_pct{0.0f};
+    float cargo_delta_pct{0.0f};
+    int32_t x{0};
+    int32_t z{0};
+};
+
+PendingCollisionBucket g_pending_collision{};
+std::mutex g_collision_mutex;
+
+void ResetPendingCollision() {
+    std::lock_guard<std::mutex> lock(g_collision_mutex);
+    g_pending_collision = PendingCollisionBucket{};
+}
+
+void RecordCollisionWearDelta(
+    int component_group, // 0 = truck/chassis, 1 = trailer, 2 = cargo
+    float delta_pct,
+    double pos_x,
+    double pos_z) {
+    if (delta_pct < 0.5f) {
+        return; // Ignore gradual natural tire/engine wear
+    }
+    std::lock_guard<std::mutex> lock(g_collision_mutex);
+    g_pending_collision.active = true;
+    g_pending_collision.last_hit_time = std::chrono::steady_clock::now();
+    g_pending_collision.x = static_cast<int32_t>(std::lround(pos_x));
+    g_pending_collision.z = static_cast<int32_t>(std::lround(pos_z));
+    if (component_group == 0) {
+        g_pending_collision.chassis_delta_pct = std::max(g_pending_collision.chassis_delta_pct, delta_pct);
+    } else if (component_group == 1) {
+        g_pending_collision.trailer_delta_pct = std::max(g_pending_collision.trailer_delta_pct, delta_pct);
+    } else if (component_group == 2) {
+        g_pending_collision.cargo_delta_pct = std::max(g_pending_collision.cargo_delta_pct, delta_pct);
+    }
+}
+
+bool FlushPendingCollisionIfReady(bool force) {
+    PendingCollisionBucket bucket{};
+    {
+        std::lock_guard<std::mutex> lock(g_collision_mutex);
+        if (!g_pending_collision.active) {
+            return false;
+        }
+        const float elapsed =
+            std::chrono::duration<float>(std::chrono::steady_clock::now() - g_pending_collision.last_hit_time).count();
+        if (!force && elapsed < 1.5f) {
+            return false;
+        }
+        bucket = g_pending_collision;
+        g_pending_collision = PendingCollisionBucket{};
+    }
+
+    const float total_diff = bucket.chassis_delta_pct + bucket.trailer_delta_pct + bucket.cargo_delta_pct;
+    if (total_diff < 0.5f) {
+        return false;
+    }
+
+    nismara::core::JobIncidentEvent ev{};
+    ev.event_type = "collision";
+    ev.created_at = FormatIsoUtcNow();
+    ev.x = bucket.x;
+    ev.z = bucket.z;
+    ev.total_damage_diff = std::round(total_diff * 10.0f) / 10.0f;
+    ev.chassis_damage = std::round(bucket.chassis_delta_pct * 10.0f) / 10.0f;
+    ev.trailers_damage = std::round(bucket.trailer_delta_pct * 10.0f) / 10.0f;
+    ev.cargo_damage = std::round(bucket.cargo_delta_pct * 10.0f) / 10.0f;
+
+    bool pushed = false;
+    nismara::core::TelemetryState::Instance().Write([&](nismara::core::TelemetrySnapshot& s) {
+        if (s.job_active && s.job_incidents.size() < 200) {
+            s.job_incidents.push_back(ev);
+            pushed = true;
+        }
+    });
+    return pushed;
+}
+
+std::string ResolveFleetNumberFromAccount(const nismara::core::DriverAccountProfile& acc) {
+    if (acc.active_fleet_index >= 0 &&
+        static_cast<size_t>(acc.active_fleet_index) < acc.fleets.size()) {
+        return acc.fleets[static_cast<size_t>(acc.active_fleet_index)].fleet_number;
+    }
+    return {};
+}
+
+std::string MapServerModeSimple(const std::string& server_mode) {
+    if (server_mode == "TruckersMP") return "truckersmp";
+    if (server_mode == "HaulMP") return "haulmp";
+    if (server_mode == "SCS Convoy") return "convoy";
+    return "sp";
+}
+
+void SaveLocalVaultCheckpointNow(const char* status_label = "Tersimpan Lokal") {
+    try {
+        const auto cfg = nismara::core::ConfigManager::Instance().GetConfig();
+        if (cfg.driver_token.empty()) return;
+        const auto snap = nismara::core::TelemetryState::Instance().GetSnapshot();
+        if (!snap.job_active || !nismara::core::LocalJobVault::Instance().HasActiveJob()) return;
+        const auto acc = nismara::core::TelemetryState::Instance().GetDriverAccount();
+        const std::string fleet_num = ResolveFleetNumberFromAccount(acc);
+        const std::string game_mode = MapServerModeSimple(snap.server_mode);
+
+        if (nismara::core::LocalJobVault::Instance().AppendCheckpoint(snap, cfg.driver_token, fleet_num, game_mode)) {
+            const int64_t now_sec = static_cast<int64_t>(std::time(nullptr));
+            nismara::core::TelemetryState::Instance().Write([now_sec, status_label](nismara::core::TelemetrySnapshot& s) {
+                s.last_checkpoint_driven_distance_km = s.job_driven_distance_km;
+                s.last_checkpoint_time_sec = static_cast<float>(now_sec);
+                s.job_pending_route_points.clear();
+                s.checkpoint_status = status_label;
+                s.checkpoint_status_timer = 4.0f;
+            });
+        }
+    } catch (...) {}
+}
+
+void ApplyLocalVaultResumeToSnapshot(
+    nismara::core::TelemetrySnapshot& s,
+    const nismara::core::LocalVaultResumeData& r) {
+    s.active_client_job_uuid = r.client_job_uuid;
+    if (!r.server_job_id.empty()) {
+        s.active_job_db_id = r.server_job_id;
+        s.active_job_sync_status = "Resumed Job #" + r.server_job_id;
+    } else {
+        s.active_job_sync_status = "Resumed Lokal (Offline)";
+    }
+    if (r.started_at_sec > 0) {
+        s.job_start_timestamp_sec = r.started_at_sec;
+    }
+    s.job_resumed_driven_distance_km = static_cast<float>(r.driven_distance_km);
+    s.job_session_start_odometer_km = s.odometer_km;
+    s.job_driven_distance_km = s.job_resumed_driven_distance_km;
+    s.last_checkpoint_driven_distance_km = s.job_resumed_driven_distance_km;
+    s.job_fuel_consumed_liters = static_cast<float>(r.fuel_used_liters);
+    s.job_max_speed_kmh = std::max(s.job_max_speed_kmh, r.max_speed_kmh);
+    s.job_average_speed_kmh = r.average_speed_kmh;
+    s.job_accum_vehicle_damage = std::max(s.job_accum_vehicle_damage, r.accum_vehicle_damage);
+    s.job_accum_trailer_damage = std::max(s.job_accum_trailer_damage, r.accum_trailer_damage);
+    s.job_accum_cargo_damage = std::max(s.job_accum_cargo_damage, r.accum_cargo_damage);
+    s.hardcore_eligible_at_start = r.hardcore_eligible_at_start;
+    if (r.hardcore_disqualified) {
+        s.hardcore_disqualified = true;
+        if (!r.hardcore_disqualify_reason.empty()) {
+            s.hardcore_disqualify_reason = r.hardcore_disqualify_reason;
+        }
+    }
+    s.hardcore_speeding_seconds = r.speeding_seconds;
+    s.sustained_race_miles = r.sustained_race_miles;
+    s.sustained_invalid_stats = r.sustained_invalid_stats;
+    s.max_continuous_overspeed_sec = r.max_continuous_overspeed_sec;
+    s.max_continuous_invalid_sec = r.max_continuous_invalid_sec;
+    s.comfort_score = r.comfort_score;
+    s.max_lateral_g = r.max_lateral_g;
+    s.max_braking_g = r.max_braking_g;
+    s.harsh_braking_count = r.harsh_braking_count;
+    s.sharp_turn_count = r.sharp_turn_count;
+    s.hard_accel_count = r.hard_accel_count;
+    if (s.job_category == "coach") {
+        if (!r.coach_stops.empty()) {
+            s.coach_stops = r.coach_stops;
+        }
+        s.coach_current_stage = std::max(s.coach_current_stage, r.coach_current_stage);
+        s.coach_satisfaction = r.coach_satisfaction;
+        s.coach_min_satisfaction = r.coach_min_satisfaction;
+    }
+    s.job_fines = r.fines;
+    s.job_incidents = r.incidents;
+    s.job_route_points = r.route_path;
+    s.job_pending_route_points.clear();
+    if (!s.job_route_points.empty()) {
+        s.route_last_recorded_x = static_cast<double>(s.job_route_points.back().x);
+        s.route_last_recorded_z = static_cast<double>(s.job_route_points.back().z);
+        s.route_has_initial_point = true;
+    }
+}
+
+// ============================================================================
+// Background Live Map Heartbeat Thread (keeps marker visible while AFK/Paused)
+// ============================================================================
+std::atomic<bool> g_live_heartbeat_stop{false};
+std::mutex g_live_heartbeat_mutex;
+std::condition_variable g_live_heartbeat_cv;
+std::thread g_live_heartbeat_thread;
+
+void LiveHeartbeatLoop() {
+    try {
+        auto last_ping = std::chrono::steady_clock::now() - std::chrono::seconds(15);
+        while (!g_live_heartbeat_stop.load()) {
+            {
+                std::unique_lock<std::mutex> lock(g_live_heartbeat_mutex);
+                g_live_heartbeat_cv.wait_for(lock, std::chrono::milliseconds(1000), [] {
+                    return g_live_heartbeat_stop.load();
+                });
+            }
+            if (g_live_heartbeat_stop.load()) break;
+
+            const auto snap = nismara::core::TelemetryState::Instance().GetSnapshot();
+            const bool present_in_world =
+                snap.sdk_active &&
+                !snap.truck_in_game_id.empty() &&
+                snap.game_time_minutes > 0 &&
+                (std::abs(snap.pos_x) > 1.0 || std::abs(snap.pos_z) > 1.0);
+            if (!present_in_world) {
+                continue;
+            }
+
+            const bool effective_paused = snap.is_paused || !snap.is_driving_in_world;
+            const float required_interval = effective_paused ? 10.0f : 3.0f;
+            const auto now = std::chrono::steady_clock::now();
+            const float elapsed = std::chrono::duration<float>(now - last_ping).count();
+            if (elapsed < required_interval) {
+                continue;
+            }
+            last_ping = now;
+
+            const auto acc = nismara::core::TelemetryState::Instance().GetDriverAccount();
+            const std::string fleet_num = ResolveFleetNumberFromAccount(acc);
+
+            nismara::core::LiveTelemetryRequest live_req;
+            live_req.game_id = (snap.game_id == "ats" || snap.game_id == "amtrucks") ? "2" : "1";
+            live_req.job_id = snap.job_active ? snap.active_job_db_id : "";
+            live_req.fleet_number = fleet_num;
+            live_req.job_category = snap.job_category;
+            std::string veh_type = (snap.job_category == "coach")
+                ? "bus"
+                : ((snap.job_category == "car") ? "car" : "truck");
+            if (acc.active_fleet_index >= 0 &&
+                static_cast<size_t>(acc.active_fleet_index) < acc.fleets.size()) {
+                std::string mt = acc.fleets[static_cast<size_t>(acc.active_fleet_index)].model_type;
+                std::transform(mt.begin(), mt.end(), mt.begin(), [](unsigned char c) {
+                    return static_cast<char>(std::tolower(c));
+                });
+                if (mt == "bus" || mt == "coach") {
+                    veh_type = "bus";
+                } else if (mt == "car") {
+                    veh_type = "car";
+                }
+            }
+            if (veh_type == "truck") {
+                std::string veh_sig = snap.truck_in_game_id + " " + snap.truck_brand + " " + snap.truck_name;
+                std::transform(veh_sig.begin(), veh_sig.end(), veh_sig.begin(), [](unsigned char c) {
+                    return static_cast<char>(std::tolower(c));
+                });
+                if (veh_sig.find("coach") != std::string::npos ||
+                    veh_sig.find("lions_24") != std::string::npos ||
+                    veh_sig.find("tourismo") != std::string::npos ||
+                    veh_sig.find("skyliner") != std::string::npos ||
+                    veh_sig.find("tourliner") != std::string::npos ||
+                    veh_sig.find("irizar") != std::string::npos ||
+                    veh_sig.find("touring") != std::string::npos ||
+                    veh_sig.find("setra") != std::string::npos ||
+                    veh_sig.find("bus") != std::string::npos) {
+                    veh_type = "bus";
+                } else if (live_req.game_id == "2" &&
+                           (veh_sig.find("ford.") != std::string::npos ||
+                            veh_sig.find("dodge.") != std::string::npos ||
+                            veh_sig.find("ram.") != std::string::npos ||
+                            veh_sig.find("chevrolet.") != std::string::npos ||
+                            veh_sig.find("nissan.") != std::string::npos ||
+                            veh_sig.find("toyota.") != std::string::npos ||
+                            veh_sig.find("jeep.") != std::string::npos ||
+                            veh_sig.find("car") != std::string::npos)) {
+                    veh_type = "car";
+                }
+            }
+            live_req.vehicle_type = veh_type;
+            live_req.passenger_satisfaction = snap.coach_satisfaction * 100.0f;
+            live_req.x = snap.pos_x;
+            live_req.y = snap.pos_y;
+            live_req.z = snap.pos_z;
+            live_req.speed = effective_paused ? 0.0f : snap.speed_kmh;
+            live_req.heading = snap.heading_deg;
+            live_req.gear = snap.current_gear;
+            live_req.driven_distance_km = snap.job_driven_distance_km;
+            live_req.is_paused = effective_paused;
+            live_req.server_type = snap.server_mode;
+            live_req.server_name = snap.server_name;
+            if (snap.job_active) {
+                live_req.source_city = snap.origin_city;
+                live_req.destination_city = snap.destination_city;
+                live_req.cargo_name = snap.cargo_name;
+                live_req.planned_distance_km = snap.planned_distance_km;
+                live_req.remaining_distance_km =
+                    static_cast<uint32_t>(std::max(0.0f, snap.navigation_distance_m / 1000.0f));
+            }
+
+            nismara::core::ApiClient::Instance().PostLiveTelemetryAsync(live_req);
+        }
+    } catch (...) {}
+}
+
+void StartLiveHeartbeatThread() {
+    g_live_heartbeat_stop.store(false);
+    if (g_live_heartbeat_thread.joinable()) {
+        g_live_heartbeat_stop.store(true);
+        g_live_heartbeat_cv.notify_all();
+        g_live_heartbeat_thread.join();
+        g_live_heartbeat_stop.store(false);
+    }
+    g_live_heartbeat_thread = std::thread(LiveHeartbeatLoop);
+}
+
+void StopLiveHeartbeatThread() {
+    g_live_heartbeat_stop.store(true);
+    g_live_heartbeat_cv.notify_all();
+    if (g_live_heartbeat_thread.joinable()) {
+        g_live_heartbeat_thread.join();
+    }
 }
 
 std::string CapitalizeStopType(const std::string& raw) {
@@ -259,7 +608,12 @@ SCSAPI_VOID OnChannelSpeed(
     const float dt = std::chrono::duration<float>(now - last_speed_sample).count();
     last_speed_sample = now;
 
-    nismara::core::TelemetryState::Instance().Write([mps, dt](nismara::core::TelemetrySnapshot& s) {
+    bool newly_race_miles = false;
+    bool newly_invalid_stats = false;
+    float triggered_speed_kmh = 0.0f;
+    float triggered_limit_kmh = 0.0f;
+
+    nismara::core::TelemetryState::Instance().Write([mps, dt, &newly_race_miles, &newly_invalid_stats, &triggered_speed_kmh, &triggered_limit_kmh](nismara::core::TelemetrySnapshot& s) {
         s.speed_mps = mps;
         s.speed_kmh = std::fabs(mps) * 3.6f;
         if (s.job_active && !s.is_paused) {
@@ -282,12 +636,14 @@ SCSAPI_VOID OnChannelSpeed(
             }
 
             // Universal Speed Cooldown (Grace Windows):
-            // - Truck ETS2: Real <= 100 km/h, Race > 100 km/h (>20s), Invalid > 180 km/h (>10s)
-            // - Truck ATS:  Real <= 130 km/h, Race > 130 km/h (>20s), Invalid > 180 km/h (>10s)
-            // - Coaches:    Real <= 110 km/h, Race > 110 km/h (>20s), Invalid > 180 km/h (>10s)
+            // - Truck ETS2:     Real <= 100 km/h, Race > 100 km/h (>20s), Invalid > 180 km/h (>10s)
+            // - Truck ATS:      Real <= 130 km/h, Race > 130 km/h (>20s), Invalid > 180 km/h (>10s)
+            // - Coaches:        Real <= 110 km/h, Race > 110 km/h (>20s), Invalid > 180 km/h (>10s)
+            // - Road Trip ATS:  Real <= 140 km/h (87 mph), Race > 140 km/h (>20s), Invalid > 180 km/h (112 mph, >10s)
             const bool is_coach = (s.job_category == "coach");
+            const bool is_car = (s.job_category == "car");
             const bool is_ats = (s.game_id == "ats" || s.game_id == "amtrucks");
-            const float real_miles_limit = is_coach ? 110.0f : (is_ats ? 130.0f : 100.0f);
+            const float real_miles_limit = is_car ? 140.0f : (is_coach ? 110.0f : (is_ats ? 130.0f : 100.0f));
             const float invalid_limit = 180.0f;
 
             if (s.speed_kmh > real_miles_limit) {
@@ -298,14 +654,21 @@ SCSAPI_VOID OnChannelSpeed(
                     }
                 }
                 if (s.overspeed_continuous_sec > s.speed_grace_limit_sec) {
+                    if (!s.sustained_race_miles) {
+                        newly_race_miles = true;
+                        triggered_speed_kmh = s.speed_kmh;
+                        triggered_limit_kmh = real_miles_limit;
+                    }
                     s.sustained_race_miles = true;
                     if (!s.hardcore_disqualified) {
                         s.hardcore_disqualified = true;
-                        s.hardcore_disqualify_reason = is_coach
-                            ? "Kecepatan melebihi 110 km/h > 20 detik (Bukan Coaches Real Miles)"
-                            : (is_ats
-                                   ? "Kecepatan melebihi 80 mph / 130 km/h > 20 detik (Bukan Real Miles)"
-                                   : "Kecepatan melebihi 100 km/h > 20 detik (Bukan Real Miles)");
+                        s.hardcore_disqualify_reason = is_car
+                            ? "Kecepatan melebihi 87 mph / 140 km/h > 20 detik (Bukan Road Trip Real Miles)"
+                            : (is_coach
+                                   ? "Kecepatan melebihi 110 km/h > 20 detik (Bukan Coaches Real Miles)"
+                                   : (is_ats
+                                          ? "Kecepatan melebihi 80 mph / 130 km/h > 20 detik (Bukan Real Miles)"
+                                          : "Kecepatan melebihi 100 km/h > 20 detik (Bukan Real Miles)"));
                     }
                 }
             } else {
@@ -320,6 +683,10 @@ SCSAPI_VOID OnChannelSpeed(
                     }
                 }
                 if (s.invalid_speed_continuous_sec > s.invalid_grace_limit_sec) {
+                    if (!s.sustained_invalid_stats) {
+                        newly_invalid_stats = true;
+                        triggered_speed_kmh = s.speed_kmh;
+                    }
                     s.sustained_invalid_stats = true;
                     if (!s.hardcore_disqualified) {
                         s.hardcore_disqualified = true;
@@ -334,6 +701,19 @@ SCSAPI_VOID OnChannelSpeed(
             s.invalid_speed_continuous_sec = 0.0f;
         }
     });
+
+    if (newly_race_miles) {
+        nismara::core::Logger::Instance().Warn(
+            "SPEED",
+            "Race Miles latched: speed=" + std::to_string(static_cast<int>(triggered_speed_kmh)) +
+                " km/h > " + std::to_string(static_cast<int>(triggered_limit_kmh)) + " km/h for >20s (Hardcore disqualified)");
+    }
+    if (newly_invalid_stats) {
+        nismara::core::Logger::Instance().Warn(
+            "SPEED",
+            "Invalid Stats latched: speed=" + std::to_string(static_cast<int>(triggered_speed_kmh)) +
+                " km/h > 180 km/h for >10s (Hardcore disqualified)");
+    }
 }
 
 SCSAPI_VOID OnChannelBusSatisfaction(
@@ -396,15 +776,20 @@ SCSAPI_VOID OnChannelLinearAcceleration(
                        : std::chrono::duration<float>(now - tp).count();
         };
 
-        if (long_g > 0.45f && elapsed_sec(last_harsh_brake) >= 3.0f) {
+        const bool is_car_comfort = (s.job_category == "car");
+        const float brake_thresh = is_car_comfort ? 0.55f : 0.45f;
+        const float turn_thresh = is_car_comfort ? 0.45f : 0.35f;
+        const float accel_thresh = is_car_comfort ? -0.45f : -0.35f;
+
+        if (long_g > brake_thresh && elapsed_sec(last_harsh_brake) >= 3.0f) {
             last_harsh_brake = now;
             s.harsh_braking_count += 1;
         }
-        if (lat_g > 0.35f && elapsed_sec(last_sharp_turn) >= 3.0f) {
+        if (lat_g > turn_thresh && elapsed_sec(last_sharp_turn) >= 3.0f) {
             last_sharp_turn = now;
             s.sharp_turn_count += 1;
         }
-        if (long_g < -0.35f && elapsed_sec(last_hard_accel) >= 3.0f) {
+        if (long_g < accel_thresh && elapsed_sec(last_hard_accel) >= 3.0f) {
             last_hard_accel = now;
             s.hard_accel_count += 1;
         }
@@ -857,8 +1242,23 @@ SCSAPI_VOID OnChannelWorldPlacement(
                     pt.z = static_cast<int32_t>(std::round(placement.position.z));
                     pt.spd = static_cast<uint8_t>(std::clamp(static_cast<int>(s.speed_kmh), 0, 255));
 
-                    s.job_route_points.push_back(pt);
-                    s.job_pending_route_points.push_back(pt);
+                    // If only the initial stationary point (<= 2 km/h) exists and the truck
+                    // has not driven yet (< 0.25 km), overwrite point #0 when the game
+                    // spawns/relocates the truck to the pickup depot so no false jump line is recorded.
+                    if (s.job_route_points.size() == 1 &&
+                        s.job_route_points.front().spd <= 2 &&
+                        pt.spd <= 2 &&
+                        s.job_driven_distance_km < 0.25f) {
+                        s.job_route_points[0] = pt;
+                        if (!s.job_pending_route_points.empty()) {
+                            s.job_pending_route_points.back() = pt;
+                        } else {
+                            s.job_pending_route_points.push_back(pt);
+                        }
+                    } else {
+                        s.job_route_points.push_back(pt);
+                        s.job_pending_route_points.push_back(pt);
+                    }
 
                     s.route_last_recorded_x = placement.position.x;
                     s.route_last_recorded_z = placement.position.z;
@@ -880,10 +1280,14 @@ SCSAPI_VOID OnChannelWear(
     const float wear = std::clamp(value->value_float.value, 0.0f, 1.0f);
 
     nismara::core::TelemetryState::Instance().Write([name, wear](nismara::core::TelemetrySnapshot& s) {
-        auto update_cumulative = [&s](float current_w, float& prev_w, float& accum_w) {
+        auto update_cumulative = [&s](float current_w, float& prev_w, float& accum_w, int comp_group) {
             if (s.job_active) {
                 if (current_w > prev_w) {
-                    accum_w = std::clamp(accum_w + (current_w - prev_w), 0.0f, 1.0f);
+                    const float delta = current_w - prev_w;
+                    accum_w = std::clamp(accum_w + delta, 0.0f, 1.0f);
+                    if (delta * 100.0f >= 0.5f) {
+                        RecordCollisionWearDelta(comp_group, delta * 100.0f, s.pos_x, s.pos_z);
+                    }
                 }
             }
             prev_w = current_w;
@@ -891,35 +1295,35 @@ SCSAPI_VOID OnChannelWear(
 
         if (std::strcmp(name, SCS_TELEMETRY_TRUCK_CHANNEL_wear_cabin) == 0) {
             s.wear_cabin = wear;
-            update_cumulative(wear, s.job_prev_wear_cabin, s.job_accum_wear_cabin);
+            update_cumulative(wear, s.job_prev_wear_cabin, s.job_accum_wear_cabin, 0);
         } else if (std::strcmp(name, SCS_TELEMETRY_TRUCK_CHANNEL_wear_chassis) == 0) {
             s.wear_chassis = wear;
-            update_cumulative(wear, s.job_prev_wear_chassis, s.job_accum_wear_chassis);
+            update_cumulative(wear, s.job_prev_wear_chassis, s.job_accum_wear_chassis, 0);
         } else if (std::strcmp(name, SCS_TELEMETRY_TRUCK_CHANNEL_wear_wheels) == 0) {
             s.wear_wheels = wear;
-            update_cumulative(wear, s.job_prev_wear_wheels, s.job_accum_wear_wheels);
+            update_cumulative(wear, s.job_prev_wear_wheels, s.job_accum_wear_wheels, 0);
         } else if (std::strcmp(name, SCS_TELEMETRY_TRUCK_CHANNEL_wear_engine) == 0) {
             s.wear_engine = wear;
-            update_cumulative(wear, s.job_prev_wear_engine, s.job_accum_wear_engine);
+            update_cumulative(wear, s.job_prev_wear_engine, s.job_accum_wear_engine, 0);
         } else if (std::strcmp(name, SCS_TELEMETRY_TRUCK_CHANNEL_wear_transmission) == 0) {
             s.wear_transmission = wear;
-            update_cumulative(wear, s.job_prev_wear_transmission, s.job_accum_wear_transmission);
+            update_cumulative(wear, s.job_prev_wear_transmission, s.job_accum_wear_transmission, 0);
         } else if (std::strcmp(name, SCS_TELEMETRY_TRAILER_CHANNEL_wear_chassis) == 0) {
             s.wear_trailer_chassis = wear;
             s.wear_trailer = std::max({s.wear_trailer_chassis, s.wear_trailer_body, s.wear_trailer_wheels});
-            update_cumulative(wear, s.job_prev_wear_trailer_chassis, s.job_accum_wear_trailer_chassis);
+            update_cumulative(wear, s.job_prev_wear_trailer_chassis, s.job_accum_wear_trailer_chassis, 1);
         } else if (std::strcmp(name, SCS_TELEMETRY_TRAILER_CHANNEL_wear_body) == 0) {
             s.wear_trailer_body = wear;
             s.wear_trailer = std::max({s.wear_trailer_chassis, s.wear_trailer_body, s.wear_trailer_wheels});
-            update_cumulative(wear, s.job_prev_wear_trailer_body, s.job_accum_wear_trailer_body);
+            update_cumulative(wear, s.job_prev_wear_trailer_body, s.job_accum_wear_trailer_body, 1);
         } else if (std::strcmp(name, SCS_TELEMETRY_TRAILER_CHANNEL_wear_wheels) == 0) {
             s.wear_trailer_wheels = wear;
             s.wear_trailer = std::max({s.wear_trailer_chassis, s.wear_trailer_body, s.wear_trailer_wheels});
-            update_cumulative(wear, s.job_prev_wear_trailer_wheels, s.job_accum_wear_trailer_wheels);
+            update_cumulative(wear, s.job_prev_wear_trailer_wheels, s.job_accum_wear_trailer_wheels, 1);
         } else if (std::strcmp(name, SCS_TELEMETRY_TRAILER_CHANNEL_cargo_damage) == 0 ||
                    std::strcmp(name, SCS_TELEMETRY_JOB_CHANNEL_cargo_damage) == 0) {
             s.cargo_damage = wear;
-            update_cumulative(wear, s.job_prev_cargo_damage, s.job_accum_cargo_damage);
+            update_cumulative(wear, s.job_prev_cargo_damage, s.job_accum_cargo_damage, 2);
         }
 
         if (s.job_active) {
@@ -977,7 +1381,10 @@ SCSAPI_VOID OnChannelGameTime(
     const float dt_wall = std::chrono::duration<float>(now - last_time_sample).count();
     last_time_sample = now;
 
-    nismara::core::TelemetryState::Instance().Write([game_time, dt_wall](nismara::core::TelemetrySnapshot& s) {
+    bool newly_warped = false;
+    float warp_ratio_snap = 0.0f;
+
+    nismara::core::TelemetryState::Instance().Write([game_time, dt_wall, &newly_warped, &warp_ratio_snap](nismara::core::TelemetrySnapshot& s) {
         if (s.job_active && dt_wall >= 1.0f && s.game_time_minutes > 0 && game_time > s.game_time_minutes && !s.is_paused) {
             const uint32_t delta_minutes = game_time - s.game_time_minutes;
 
@@ -998,6 +1405,10 @@ SCSAPI_VOID OnChannelGameTime(
             if (time_ratio > 26.0f) {
                 consecutive_warp_ticks++;
                 if (consecutive_warp_ticks >= 3) {
+                    if (!s.hardcore_warp_detected) {
+                        newly_warped = true;
+                        warp_ratio_snap = time_ratio;
+                    }
                     s.hardcore_warp_detected = true;
                     if (!s.hardcore_disqualified) {
                         s.hardcore_disqualified = true;
@@ -1010,6 +1421,12 @@ SCSAPI_VOID OnChannelGameTime(
         }
         s.game_time_minutes = game_time;
     });
+
+    if (newly_warped) {
+        nismara::core::Logger::Instance().Warn(
+            "ANTICHEAT",
+            "Time warp/speedhack detected (time_ratio=" + std::to_string(static_cast<int>(warp_ratio_snap)) + "x); Hardcore disqualified");
+    }
 }
 
 SCSAPI_VOID OnChannelNextRestStop(
@@ -1088,56 +1505,74 @@ SCSAPI_VOID OnTelemetryFrameStart(
         }
     }
 
-    // Periodic Hardcore cvar / mod tamper check while driving an active job (every 5 seconds)
+    // Periodic Hardcore profile / mod check every 2 seconds:
+    // - While idle / menu / free roam: keeps UI status live immediately after user adjusts settings or reloads profile.
+    // - While on an active job: detects mid-trip tampering (Options menu config_local.cfg OR Developer Console game.log.txt)
+    //   and permanently latches hardcore_disqualified = true even if reverted before delivery.
     static auto last_cvar_check_time = std::chrono::steady_clock::now();
     const float cvar_dt = std::chrono::duration<float>(now - last_cvar_check_time).count();
-    if (cvar_dt >= 5.0f) {
+    if (cvar_dt >= 2.0f) {
         last_cvar_check_time = now;
-        const auto snap = nismara::core::TelemetryState::Instance().GetSnapshot();
-        const bool should_scan = snap.job_active && !snap.hardcore_disqualified;
+        try {
+            // Live hot-reload of Companion UI preferences (keybinds, wallpapers, Discord RPC)
+            nismara::core::ConfigManager::Instance().ReloadIfModified();
 
-        if (should_scan) {
-            try {
-                const auto game_docs = nismara::core::ConfigManager::Instance().GetGameUserDataDirectory();
-                std::error_code ec;
-                static std::filesystem::file_time_type last_cfg_time{};
-                static std::filesystem::file_time_type last_log_time{};
-                const auto cfg_path = game_docs / "config.cfg";
-                const auto log_path = game_docs / "game.log.txt";
-                const auto cur_cfg_time = std::filesystem::last_write_time(cfg_path, ec);
-                const auto cur_log_time = std::filesystem::last_write_time(log_path, ec);
-                if (cur_cfg_time != last_cfg_time || cur_log_time != last_log_time) {
-                    last_cfg_time = cur_cfg_time;
-                    last_log_time = cur_log_time;
-                    const auto hc_status = nismara::core::ProfileValidator::ScanProfileSettings(game_docs);
-                    nismara::core::TelemetryState::Instance().Write([&hc_status](nismara::core::TelemetrySnapshot& s) {
-                        s.hc_traffic_ok = hc_status.traffic_ok;
-                        s.hc_fatigue_ok = hc_status.fatigue_ok;
-                        s.hc_police_ok = hc_status.police_ok;
-                        s.hc_parking_ok = hc_status.parking_ok;
-                        s.hc_road_events_ok = hc_status.road_events_ok;
-                        s.hc_rain_prob_ok = hc_status.rain_prob_ok;
-                        s.hc_advanced_coupling_ok = hc_status.advanced_coupling_ok;
-                        s.hc_fuel_simulation_ok = hc_status.fuel_simulation_ok;
-                        s.hc_air_brake_ok = hc_status.air_brake_ok;
-                        s.hc_forbidden_mods_found = hc_status.has_forbidden_mods;
-                        if (hc_status.has_forbidden_mods && !hc_status.forbidden_mods.empty()) {
-                            s.hc_forbidden_mods_list.clear();
-                            for (size_t i = 0; i < hc_status.forbidden_mods.size(); ++i) {
-                                if (i > 0) s.hc_forbidden_mods_list += ", ";
-                                s.hc_forbidden_mods_list += hc_status.forbidden_mods[i];
-                            }
+            const auto game_docs = nismara::core::ConfigManager::Instance().GetGameUserDataDirectory();
+            static uint64_t last_watched_sig = 0;
+            const uint64_t cur_sig = nismara::core::ProfileValidator::GetWatchedConfigSignature(game_docs);
+            if (cur_sig != 0 && cur_sig != last_watched_sig) {
+                last_watched_sig = cur_sig;
+                const auto hc_status = nismara::core::ProfileValidator::ScanProfileSettings(game_docs);
+                bool midtrip_tampered = false;
+                std::string midtrip_reason;
+                bool active_no_trailer = false;
+                nismara::core::TelemetryState::Instance().Write([&](nismara::core::TelemetrySnapshot& s) {
+                    s.hardcore_profile_scanned = hc_status.scanned;
+                    s.hc_traffic_ok = hc_status.traffic_ok;
+                    s.hc_fatigue_ok = hc_status.fatigue_ok;
+                    s.hc_police_ok = hc_status.police_ok;
+                    s.hc_parking_ok = hc_status.parking_ok;
+                    s.hc_road_events_ok = hc_status.road_events_ok;
+                    s.hc_rain_prob_ok = hc_status.rain_prob_ok;
+                    s.hc_advanced_coupling_ok = hc_status.advanced_coupling_ok;
+                    s.hc_fuel_simulation_ok = hc_status.fuel_simulation_ok;
+                    s.hc_air_brake_ok = hc_status.air_brake_ok;
+                    s.hc_forbidden_mods_found = hc_status.has_forbidden_mods;
+                    s.hc_forbidden_mods_list.clear();
+                    if (hc_status.has_forbidden_mods && !hc_status.forbidden_mods.empty()) {
+                        for (size_t i = 0; i < hc_status.forbidden_mods.size(); ++i) {
+                            if (i > 0) s.hc_forbidden_mods_list += ", ";
+                            s.hc_forbidden_mods_list += hc_status.forbidden_mods[i];
                         }
+                    }
 
-                        if (s.job_active && !s.hardcore_disqualified &&
-                            !AreHardcoreSettingsValid(hc_status, s.job_category == "coach")) {
-                            s.hardcore_disqualified = true;
-                            s.hardcore_disqualify_reason = "Pengaturan diubah saat rute: " + hc_status.GetSummaryReason();
-                        }
-                    });
+                    active_no_trailer = (s.job_category == "coach" || s.job_category == "car");
+                    if (s.job_active && !s.hardcore_disqualified &&
+                        !AreHardcoreSettingsValid(hc_status, active_no_trailer)) {
+                        s.hardcore_disqualified = true;
+                        s.hardcore_disqualify_reason = "Pengaturan diubah saat rute: " + hc_status.GetSummaryReason(active_no_trailer);
+                        midtrip_tampered = true;
+                        midtrip_reason = s.hardcore_disqualify_reason;
+                    }
+                });
+
+                const std::string cur_summary = hc_status.GetSummaryReason(active_no_trailer) +
+                    "|" + (hc_status.active_config_local_path.empty() ? "none" : hc_status.active_config_local_path);
+                if (midtrip_tampered) {
+                    g_last_logged_hc_summary = cur_summary;
+                    nismara::core::Logger::Instance().Warn(
+                        "HARDCORE",
+                        "Mid-trip setting tamper latched! " + midtrip_reason +
+                            " | profile_cfg=" + (hc_status.active_config_local_path.empty() ? "none" : hc_status.active_config_local_path));
+                } else if (cur_summary != g_last_logged_hc_summary) {
+                    g_last_logged_hc_summary = cur_summary;
+                    nismara::core::Logger::Instance().Info(
+                        "HARDCORE",
+                        "Config change re-scan: " + hc_status.GetSummaryReason(active_no_trailer) +
+                            " | profile_cfg=" + (hc_status.active_config_local_path.empty() ? "none" : hc_status.active_config_local_path));
                 }
-            } catch (...) {}
-        }
+            }
+        } catch (...) {}
     }
 
     nismara::core::TelemetryState::Instance().Write([sim_advanced](nismara::core::TelemetrySnapshot& s) {
@@ -1162,118 +1597,44 @@ SCSAPI_VOID OnTelemetryFrameStart(
         }
     });
 
-    // Live GPS Ping to Redis / API (every 3 seconds while driving in-world)
-    static auto last_live_ping_time = std::chrono::steady_clock::now();
-    const float ping_dt = std::chrono::duration<float>(now - last_live_ping_time).count();
-    if (ping_dt >= 3.0f) {
-        last_live_ping_time = now;
-        const auto snap = nismara::core::TelemetryState::Instance().GetSnapshot();
-        if (snap.is_driving_in_world && !snap.truck_in_game_id.empty()) {
-            const auto acc = nismara::core::TelemetryState::Instance().GetDriverAccount();
-            std::string fleet_num;
-            if (acc.active_fleet_index >= 0 && acc.active_fleet_index < static_cast<int>(acc.fleets.size())) {
-                fleet_num = acc.fleets[acc.active_fleet_index].fleet_number;
-            }
-
-            nismara::core::LiveTelemetryRequest live_req;
-            live_req.game_id = (snap.game_id == "ats" || snap.game_id == "amtrucks") ? "2" : "1";
-            live_req.job_id = snap.job_active ? snap.active_job_db_id : "";
-            live_req.fleet_number = fleet_num;
-            live_req.job_category = snap.job_category;
-            std::string veh_type = (snap.job_category == "coach") ? "bus" : "truck";
-            if (acc.active_fleet_index >= 0 && acc.active_fleet_index < static_cast<int>(acc.fleets.size())) {
-                if (acc.fleets[acc.active_fleet_index].model_type == "bus") {
-                    veh_type = "bus";
-                }
-            }
-            live_req.vehicle_type = veh_type;
-            live_req.passenger_satisfaction = snap.coach_satisfaction * 100.0f;
-            live_req.x = snap.pos_x;
-            live_req.y = snap.pos_y;
-            live_req.z = snap.pos_z;
-            live_req.speed = snap.speed_kmh;
-            live_req.heading = snap.heading_deg;
-            live_req.gear = snap.current_gear;
-            live_req.driven_distance_km = snap.job_driven_distance_km;
-            live_req.is_paused = snap.is_paused;
-            live_req.server_type = snap.server_mode;
-            live_req.server_name = snap.server_name;
-            if (snap.job_active) {
-                live_req.source_city = snap.origin_city;
-                live_req.destination_city = snap.destination_city;
-                live_req.cargo_name = snap.cargo_name;
-                live_req.planned_distance_km = snap.planned_distance_km;
-                live_req.remaining_distance_km = static_cast<uint32_t>(std::max(0.0f, snap.navigation_distance_m / 1000.0f));
-            }
-
-            nismara::core::ApiClient::Instance().PostLiveTelemetryAsync(live_req);
-        }
+    // Flush debounced collision incident (1.5s window) and immediately lock damage to local vault
+    if (FlushPendingCollisionIfReady(false)) {
+        SaveLocalVaultCheckpointNow("Insiden Tercatat Lokal");
     }
 
-    // Checkpoint Trigger (Truck stopped OR 3-minute continuous highway driving autosave)
+    // Periodic Local-First Vault Checkpoint (~1ms atomic disk write, 0 server/Redis load)
     static auto last_checkpoint_time = std::chrono::steady_clock::now();
+    static bool prev_hc_disq_latched = false;
     const float cp_dt = std::chrono::duration<float>(now - last_checkpoint_time).count();
     const auto snap_for_cp = nismara::core::TelemetryState::Instance().GetSnapshot();
-    const bool has_delivery = snap_for_cp.job_active && !snap_for_cp.active_job_db_id.empty();
+    const bool has_delivery = snap_for_cp.job_active && nismara::core::LocalJobVault::Instance().HasActiveJob();
 
     if (has_delivery) {
+        const bool hc_newly_disqualified = snap_for_cp.hardcore_disqualified && !prev_hc_disq_latched;
+        prev_hc_disq_latched = snap_for_cp.hardcore_disqualified;
+
         const bool is_stopped = (snap_for_cp.speed_kmh < 0.5f) &&
                                 (snap_for_cp.parking_brake || !snap_for_cp.engine_running || snap_for_cp.is_paused);
         const float dist_since_last_cp = snap_for_cp.job_driven_distance_km - snap_for_cp.last_checkpoint_driven_distance_km;
 
-        const bool trigger_stopped = is_stopped && (cp_dt >= 30.0f) && (dist_since_last_cp >= 0.5f);
-        const bool trigger_autosave = (cp_dt >= 180.0f) && (dist_since_last_cp >= 2.0f);
+        const bool trigger_stopped = is_stopped && (cp_dt >= 30.0f) && (dist_since_last_cp >= 0.2f);
+        const bool trigger_autosave = (cp_dt >= 60.0f) && (dist_since_last_cp >= 0.5f);
 
-        if (trigger_stopped || trigger_autosave) {
+        if (hc_newly_disqualified || trigger_stopped || trigger_autosave) {
             last_checkpoint_time = now;
+            SaveLocalVaultCheckpointNow("Tersimpan Lokal");
+        }
+    } else {
+        prev_hc_disq_latched = false;
+    }
 
-            nismara::core::JobCheckpointRequest cp_req;
-            cp_req.job_id = snap_for_cp.active_job_db_id;
-            cp_req.game_id = (snap_for_cp.game_id == "ats" || snap_for_cp.game_id == "amtrucks") ? "2" : "1";
-            cp_req.job_category = snap_for_cp.job_category;
-            cp_req.current_stage = snap_for_cp.coach_current_stage;
-            cp_req.stops = snap_for_cp.coach_stops;
-            cp_req.passenger_satisfaction = snap_for_cp.coach_satisfaction * 100.0f;
-            cp_req.min_passenger_satisfaction = snap_for_cp.coach_min_satisfaction * 100.0f;
-            cp_req.average_speed_kmh = snap_for_cp.job_average_speed_kmh;
-            cp_req.sustained_race_miles = snap_for_cp.sustained_race_miles;
-            cp_req.sustained_invalid_stats = snap_for_cp.sustained_invalid_stats;
-            cp_req.max_continuous_overspeed_sec = snap_for_cp.max_continuous_overspeed_sec;
-            cp_req.max_continuous_invalid_sec = snap_for_cp.max_continuous_invalid_sec;
-            cp_req.comfort_score = snap_for_cp.comfort_score;
-            cp_req.max_lateral_g = snap_for_cp.max_lateral_g;
-            cp_req.max_braking_g = snap_for_cp.max_braking_g;
-            cp_req.harsh_braking_count = snap_for_cp.harsh_braking_count;
-            cp_req.sharp_turn_count = snap_for_cp.sharp_turn_count;
-            cp_req.hard_accel_count = snap_for_cp.hard_accel_count;
-            cp_req.driven_distance_km = snap_for_cp.job_driven_distance_km;
-            cp_req.fuel_used_liters = snap_for_cp.job_fuel_consumed_liters;
-            cp_req.max_speed_kmh = std::max(snap_for_cp.job_max_speed_kmh, snap_for_cp.speed_kmh);
-            cp_req.fines = snap_for_cp.job_fines;
-            cp_req.accum_vehicle_damage = snap_for_cp.job_accum_vehicle_damage;
-            cp_req.accum_trailer_damage = snap_for_cp.job_accum_trailer_damage;
-            cp_req.accum_cargo_damage = snap_for_cp.job_accum_cargo_damage;
-
-            const int64_t now_sec = static_cast<int64_t>(std::time(nullptr));
-            cp_req.duration_seconds = (snap_for_cp.job_start_timestamp_sec > 0 && now_sec > snap_for_cp.job_start_timestamp_sec)
-                                          ? (now_sec - snap_for_cp.job_start_timestamp_sec)
-                                          : 60;
-            cp_req.last_pos_x = snap_for_cp.pos_x;
-            cp_req.last_pos_y = snap_for_cp.pos_y;
-            cp_req.last_pos_z = snap_for_cp.pos_z;
-            cp_req.hardcore_disqualified = snap_for_cp.hardcore_disqualified;
-            cp_req.hardcore_disqualify_reason = snap_for_cp.hardcore_disqualify_reason;
-            cp_req.new_route_points = snap_for_cp.job_pending_route_points;
-
-            nismara::core::ApiClient::Instance().PostJobCheckpointAsync(cp_req);
-
-            nismara::core::TelemetryState::Instance().Write([now_sec](nismara::core::TelemetrySnapshot& s) {
-                s.last_checkpoint_driven_distance_km = s.job_driven_distance_km;
-                s.last_checkpoint_time_sec = static_cast<float>(now_sec);
-                s.job_pending_route_points.clear();
-                s.checkpoint_status = "Menyimpan Checkpoint...";
-                s.checkpoint_status_timer = 5.0f;
-            });
+    // Auto-Reconnect Outbox Drain (every 30 seconds when pending offline jobs exist)
+    static auto last_outbox_retry_time = std::chrono::steady_clock::now();
+    const float outbox_dt = std::chrono::duration<float>(now - last_outbox_retry_time).count();
+    if (outbox_dt >= 30.0f) {
+        last_outbox_retry_time = now;
+        if (snap_for_cp.pending_offline_jobs_count > 0 && nismara::core::IsCompanionAppRunning()) {
+            nismara::core::ApiClient::Instance().FlushPendingOutboxAsync();
         }
     }
 
@@ -1415,7 +1776,7 @@ SCSAPI_VOID OnTelemetryConfiguration(
         const bool special_job = GetBoolAttribute(info->attributes, SCS_TELEMETRY_CONFIG_ATTRIBUTE_special_job, false);
         std::string market = GetStringAttribute(*info, SCS_TELEMETRY_CONFIG_ATTRIBUTE_job_market, "");
         if (market.empty()) {
-            market = GetStringAttribute(*info, SCS_TELEMETRY_CONFIG_ATTRIBUTE_car_job_market, "standard");
+            market = GetStringAttribute(*info, SCS_TELEMETRY_CONFIG_ATTRIBUTE_car_job_market, is_car_job ? "dispatch_job" : "standard");
         }
 
         bool should_post_start = false;
@@ -1454,16 +1815,20 @@ SCSAPI_VOID OnTelemetryConfiguration(
             s.planned_distance_km = planned_km;
             s.job_market = market;
             s.is_special_job = special_job;
-            s.last_job_status = "Active Contract (job_started)";
+            s.last_job_status = is_car_job ? "Active Road Trip (car_job)" : "Active Contract (job_started)";
 
             if (is_new_contract) {
                 g_has_pos_baseline = false;
+                ResetPendingCollision();
                 s.job_start_odometer_km = s.odometer_km;
                 s.job_start_timestamp_sec = static_cast<int64_t>(std::time(nullptr));
                 s.job_last_fuel_liters = s.fuel_current;
                 s.job_fuel_consumed_liters = 0.0f;
                 s.job_max_speed_kmh = s.speed_kmh;
                 s.job_fines.clear();
+                s.job_incidents.clear();
+                s.active_job_db_id.clear();
+                s.active_client_job_uuid.clear();
 
                 // Hardcore tracking reset
                 s.hardcore_speeding_seconds = 0.0f;
@@ -1495,11 +1860,11 @@ SCSAPI_VOID OnTelemetryConfiguration(
                         }
                     }
 
-                    const bool hc_valid_at_start = hc_status.AllSettingsValid();
+                    const bool hc_valid_at_start = AreHardcoreSettingsValid(hc_status, is_car_job);
                     s.hardcore_eligible_at_start = hc_valid_at_start;
                     s.hardcore_disqualified = !hc_valid_at_start;
                     if (!hc_valid_at_start) {
-                        s.hardcore_disqualify_reason = hc_status.GetSummaryReason();
+                        s.hardcore_disqualify_reason = hc_status.GetSummaryReason(is_car_job);
                     } else {
                         s.hardcore_disqualify_reason.clear();
                     }
@@ -1567,8 +1932,51 @@ SCSAPI_VOID OnTelemetryConfiguration(
             }
         });
 
-        if (should_post_start && nismara::core::IsCompanionAppRunning()) {
-            nismara::core::ApiClient::Instance().PostJobStartAsync(start_req);
+        if (should_post_start) {
+            const auto cfg = nismara::core::ConfigManager::Instance().GetConfig();
+            const auto snap_now = nismara::core::TelemetryState::Instance().GetSnapshot();
+            const bool companion_ok = nismara::core::IsCompanionAppRunning();
+            nismara::core::LocalVaultResumeData resumed_vault{};
+            if (!cfg.driver_token.empty() &&
+                nismara::core::LocalJobVault::Instance().TryResumeActiveJob(snap_now, cfg.driver_token, resumed_vault)) {
+                nismara::core::TelemetryState::Instance().Write([&resumed_vault](nismara::core::TelemetrySnapshot& s) {
+                    ApplyLocalVaultResumeToSnapshot(s, resumed_vault);
+                });
+                start_req.client_job_uuid = resumed_vault.client_job_uuid;
+                nismara::core::Logger::Instance().Info(
+                    "JOB",
+                    "Resumed " + start_req.job_category + " job from local vault (uuid=" + resumed_vault.client_job_uuid +
+                        ", route=" + src_city + " -> " + dst_city + ", fleet=" +
+                        (matched_fleet_number.empty() ? "SEWA" : matched_fleet_number) + ")");
+                if (resumed_vault.server_job_id.empty()) {
+                    if (companion_ok) {
+                        nismara::core::ApiClient::Instance().PostJobStartAsync(start_req);
+                    } else {
+                        nismara::core::Logger::Instance().Warn("GATEKEEPER", "Skipped /jobs/start (resume): Nismara Companion not running");
+                    }
+                }
+            } else {
+                const std::string new_uuid = nismara::core::LocalJobVault::Instance().BeginJob(
+                    snap_now, cfg.driver_token, matched_fleet_number, start_req.game_mode);
+                start_req.client_job_uuid = new_uuid;
+                nismara::core::TelemetryState::Instance().Write([&new_uuid](nismara::core::TelemetrySnapshot& s) {
+                    s.active_client_job_uuid = new_uuid;
+                });
+                nismara::core::Logger::Instance().Info(
+                    "JOB",
+                    "Started " + start_req.job_category + " job (uuid=" + new_uuid +
+                        ", route=" + src_city + " -> " + dst_city + ", planned=" + std::to_string(planned_km) +
+                        " km, mode=" + start_req.game_mode + ", fleet=" +
+                        (matched_fleet_number.empty() ? "SEWA" : matched_fleet_number) +
+                        ", hcStart=" + (snap_now.hardcore_eligible_at_start ? "OK" : ("NO: " + snap_now.hardcore_disqualify_reason)) + ")");
+                if (!companion_ok) {
+                    nismara::core::Logger::Instance().Warn("GATEKEEPER", "Skipped /jobs/start: Nismara Companion is not running");
+                } else if (cfg.driver_token.empty()) {
+                    nismara::core::Logger::Instance().Warn("GATEKEEPER", "Skipped /jobs/start: driver_token is empty (not logged in)");
+                } else {
+                    nismara::core::ApiClient::Instance().PostJobStartAsync(start_req);
+                }
+            }
         }
 
         LogToGame(SCS_LOG_TYPE_message, "[NismaraTracker] Active job loaded: %s (%s -> %s)",
@@ -1658,7 +2066,6 @@ SCSAPI_VOID OnTelemetryConfiguration(
         bool should_post_start = false;
         bool should_post_stage_cp = false;
         nismara::core::JobStartRequest start_req{};
-        nismara::core::JobCheckpointRequest cp_req{};
 
         const auto acc = nismara::core::TelemetryState::Instance().GetDriverAccount();
         std::string matched_fleet_number;
@@ -1693,6 +2100,7 @@ SCSAPI_VOID OnTelemetryConfiguration(
 
             if (is_new_contract) {
                 g_has_pos_baseline = false;
+                ResetPendingCollision();
                 s.coach_stops = parsed_stops;
                 s.coach_current_stage = current_stage;
                 s.coach_stage_start_driven_km = 0.0f;
@@ -1706,6 +2114,9 @@ SCSAPI_VOID OnTelemetryConfiguration(
                 s.job_fuel_consumed_liters = 0.0f;
                 s.job_max_speed_kmh = s.speed_kmh;
                 s.job_fines.clear();
+                s.job_incidents.clear();
+                s.active_job_db_id.clear();
+                s.active_client_job_uuid.clear();
 
                 s.hardcore_speeding_seconds = 0.0f;
                 s.hardcore_rest_overdue_minutes = 0;
@@ -1737,7 +2148,7 @@ SCSAPI_VOID OnTelemetryConfiguration(
                     const bool hc_valid_at_start = AreHardcoreSettingsValid(hc_status, true);
                     s.hardcore_eligible_at_start = hc_valid_at_start;
                     s.hardcore_disqualified = !hc_valid_at_start;
-                    s.hardcore_disqualify_reason = hc_valid_at_start ? "" : hc_status.GetSummaryReason();
+                    s.hardcore_disqualify_reason = hc_valid_at_start ? "" : hc_status.GetSummaryReason(true);
                 } catch (...) {}
 
                 s.job_prev_wear_engine = s.wear_engine;
@@ -1820,57 +2231,61 @@ SCSAPI_VOID OnTelemetryConfiguration(
                     }
                     s.coach_stage_start_driven_km = s.job_driven_distance_km;
                     s.coach_current_stage = current_stage;
-
-                    if (!s.active_job_db_id.empty()) {
-                        should_post_stage_cp = true;
-                        cp_req.job_id = s.active_job_db_id;
-                        cp_req.game_id = (s.game_id == "ats" || s.game_id == "amtrucks") ? "2" : "1";
-                        cp_req.job_category = "coach";
-                        cp_req.current_stage = s.coach_current_stage;
-                        cp_req.stops = s.coach_stops;
-                        cp_req.passenger_satisfaction = s.coach_satisfaction * 100.0f;
-                        cp_req.min_passenger_satisfaction = s.coach_min_satisfaction * 100.0f;
-                        cp_req.average_speed_kmh = s.job_average_speed_kmh;
-                        cp_req.sustained_race_miles = s.sustained_race_miles;
-                        cp_req.sustained_invalid_stats = s.sustained_invalid_stats;
-                        cp_req.max_continuous_overspeed_sec = s.max_continuous_overspeed_sec;
-                        cp_req.max_continuous_invalid_sec = s.max_continuous_invalid_sec;
-                        cp_req.comfort_score = s.comfort_score;
-                        cp_req.max_lateral_g = s.max_lateral_g;
-                        cp_req.max_braking_g = s.max_braking_g;
-                        cp_req.harsh_braking_count = s.harsh_braking_count;
-                        cp_req.sharp_turn_count = s.sharp_turn_count;
-                        cp_req.hard_accel_count = s.hard_accel_count;
-                        cp_req.driven_distance_km = s.job_driven_distance_km;
-                        cp_req.fuel_used_liters = s.job_fuel_consumed_liters;
-                        cp_req.max_speed_kmh = std::max(s.job_max_speed_kmh, s.speed_kmh);
-                        cp_req.fines = s.job_fines;
-                        cp_req.accum_vehicle_damage = s.job_accum_vehicle_damage;
-                        cp_req.accum_trailer_damage = 0.0f;
-                        cp_req.accum_cargo_damage = 0.0f;
-                        const int64_t now_sec = static_cast<int64_t>(std::time(nullptr));
-                        cp_req.duration_seconds = (s.job_start_timestamp_sec > 0 && now_sec > s.job_start_timestamp_sec)
-                            ? (now_sec - s.job_start_timestamp_sec)
-                            : 60;
-                        cp_req.last_pos_x = s.pos_x;
-                        cp_req.last_pos_y = s.pos_y;
-                        cp_req.last_pos_z = s.pos_z;
-                        cp_req.hardcore_disqualified = s.hardcore_disqualified;
-                        cp_req.hardcore_disqualify_reason = s.hardcore_disqualify_reason;
-                        cp_req.new_route_points = s.job_pending_route_points;
-                        s.job_pending_route_points.clear();
-                        s.last_checkpoint_driven_distance_km = s.job_driven_distance_km;
-                        s.checkpoint_status = "Halte Tersimpan";
-                        s.checkpoint_status_timer = 5.0f;
-                    }
+                    should_post_stage_cp = true;
+                    s.job_pending_route_points.clear();
+                    s.last_checkpoint_driven_distance_km = s.job_driven_distance_km;
+                    s.checkpoint_status = "Halte Tersimpan";
+                    s.checkpoint_status_timer = 5.0f;
                 }
             }
         });
 
-        if (should_post_start && nismara::core::IsCompanionAppRunning()) {
-            nismara::core::ApiClient::Instance().PostJobStartAsync(start_req);
-        } else if (should_post_stage_cp && nismara::core::IsCompanionAppRunning()) {
-            nismara::core::ApiClient::Instance().PostJobCheckpointAsync(cp_req);
+        if (should_post_start) {
+            const auto cfg = nismara::core::ConfigManager::Instance().GetConfig();
+            const auto snap_now = nismara::core::TelemetryState::Instance().GetSnapshot();
+            const bool companion_ok = nismara::core::IsCompanionAppRunning();
+            nismara::core::LocalVaultResumeData resumed_vault{};
+            if (!cfg.driver_token.empty() &&
+                nismara::core::LocalJobVault::Instance().TryResumeActiveJob(snap_now, cfg.driver_token, resumed_vault)) {
+                nismara::core::TelemetryState::Instance().Write([&resumed_vault](nismara::core::TelemetrySnapshot& s) {
+                    ApplyLocalVaultResumeToSnapshot(s, resumed_vault);
+                });
+                start_req.client_job_uuid = resumed_vault.client_job_uuid;
+                nismara::core::Logger::Instance().Info(
+                    "JOB",
+                    "Resumed coach job from local vault (uuid=" + resumed_vault.client_job_uuid +
+                        ", route=" + snap_now.origin_city + " -> " + snap_now.destination_city + ")");
+                if (resumed_vault.server_job_id.empty()) {
+                    if (companion_ok) {
+                        nismara::core::ApiClient::Instance().PostJobStartAsync(start_req);
+                    } else {
+                        nismara::core::Logger::Instance().Warn("GATEKEEPER", "Skipped coach /jobs/start (resume): Nismara Companion not running");
+                    }
+                }
+            } else {
+                const std::string new_uuid = nismara::core::LocalJobVault::Instance().BeginJob(
+                    snap_now, cfg.driver_token, matched_fleet_number, start_req.game_mode);
+                start_req.client_job_uuid = new_uuid;
+                nismara::core::TelemetryState::Instance().Write([&new_uuid](nismara::core::TelemetrySnapshot& s) {
+                    s.active_client_job_uuid = new_uuid;
+                });
+                nismara::core::Logger::Instance().Info(
+                    "JOB",
+                    "Started coach job (uuid=" + new_uuid + ", route=" + snap_now.origin_city + " -> " +
+                        snap_now.destination_city + ", stops=" + std::to_string(parsed_stops.size()) +
+                        ", pax=" + std::to_string(total_pax) + ", fleet=" +
+                        (matched_fleet_number.empty() ? "SEWA" : matched_fleet_number) +
+                        ", hcStart=" + (snap_now.hardcore_eligible_at_start ? "OK" : ("NO: " + snap_now.hardcore_disqualify_reason)) + ")");
+                if (!companion_ok) {
+                    nismara::core::Logger::Instance().Warn("GATEKEEPER", "Skipped coach /jobs/start: Nismara Companion is not running");
+                } else if (cfg.driver_token.empty()) {
+                    nismara::core::Logger::Instance().Warn("GATEKEEPER", "Skipped coach /jobs/start: driver_token is empty (not logged in)");
+                } else {
+                    nismara::core::ApiClient::Instance().PostJobStartAsync(start_req);
+                }
+            }
+        } else if (should_post_stage_cp) {
+            SaveLocalVaultCheckpointNow("Halte Tersimpan Lokal");
         }
 
         LogToGame(
@@ -1915,11 +2330,26 @@ SCSAPI_VOID OnTelemetryGameplayEvent(
             0);
 
         if (fine_amt > 0) {
+            bool fine_added = false;
             nismara::core::TelemetryState::Instance().Write([&](nismara::core::TelemetrySnapshot& s) {
                 if (s.job_active) {
                     s.job_fines.emplace_back(offence, fine_amt);
+                    if (s.job_incidents.size() < 200) {
+                        nismara::core::JobIncidentEvent inc{};
+                        inc.event_type = "fined";
+                        inc.created_at = FormatIsoUtcNow();
+                        inc.x = static_cast<int32_t>(std::lround(s.pos_x));
+                        inc.z = static_cast<int32_t>(std::lround(s.pos_z));
+                        inc.offence = offence;
+                        inc.fine_amount = fine_amt;
+                        s.job_incidents.push_back(std::move(inc));
+                    }
+                    fine_added = true;
                 }
             });
+            if (fine_added) {
+                SaveLocalVaultCheckpointNow("Tilang Tercatat Lokal");
+            }
             LogToGame(SCS_LOG_TYPE_message, "[NismaraTracker] Traffic fine recorded: %s (%lld)", offence.c_str(), fine_amt);
         }
         return;
@@ -1967,6 +2397,8 @@ SCSAPI_VOID OnTelemetryGameplayEvent(
         std::strcmp(info->id, "job_finished") == 0) {
         const bool is_bus_completed =
             (std::strcmp(info->id, SCS_TELEMETRY_GAMEPLAY_EVENT_bus_job_completed) == 0);
+        const bool is_car_completed =
+            (std::strcmp(info->id, SCS_TELEMETRY_GAMEPLAY_EVENT_car_job_delivered) == 0);
         const int64_t event_revenue = GetS64Attribute(
             info->attributes,
             SCS_TELEMETRY_GAMEPLAY_EVENT_ATTRIBUTE_revenue,
@@ -1985,6 +2417,13 @@ SCSAPI_VOID OnTelemetryGameplayEvent(
             SCS_VALUE_TYPE_float);
         const float event_cargo_dmg = cdmg_attr ? cdmg_attr->value.value_float.value : 0.0f;
 
+        const auto* vdmg_attr = FindNamedAttr(
+            info->attributes,
+            SCS_TELEMETRY_GAMEPLAY_EVENT_ATTRIBUTE_vehicle_damage,
+            SCS_U32_NIL,
+            SCS_VALUE_TYPE_float);
+        const float event_vehicle_dmg = vdmg_attr ? std::clamp(vdmg_attr->value.value_float.value, 0.0f, 1.0f) : 0.0f;
+
         const auto* pax_sat_attr = FindNamedAttr(
             info->attributes,
             SCS_TELEMETRY_GAMEPLAY_EVENT_ATTRIBUTE_passenger_satisfaction,
@@ -1997,61 +2436,71 @@ SCSAPI_VOID OnTelemetryGameplayEvent(
             SCS_TELEMETRY_GAMEPLAY_EVENT_ATTRIBUTE_auto_park_used,
             false);
 
+        // Flush any pending collision delta immediately before finalizing outbox
+        FlushPendingCollisionIfReady(true);
+
         const auto acc = nismara::core::TelemetryState::Instance().GetDriverAccount();
         std::string matched_fleet_number;
         if (acc.active_fleet_index >= 0 && acc.active_fleet_index < static_cast<int>(acc.fleets.size())) {
             matched_fleet_number = acc.fleets[acc.active_fleet_index].fleet_number;
         }
 
-        nismara::core::JobCompleteRequest comp_req{};
+        nismara::core::TelemetrySnapshot final_snap{};
+        bool final_is_late = false;
+        uint64_t final_in_game_rev = 0;
+        std::string final_game_mode = "sp";
+
+        // Fresh Hardcore profile scan at delivery finish so final payload always reflects current settings
+        nismara::core::HardcoreProfileStatus finish_hc_status{};
+        try {
+            const auto game_docs = nismara::core::ConfigManager::Instance().GetGameUserDataDirectory();
+            finish_hc_status = nismara::core::ProfileValidator::ScanProfileSettings(game_docs);
+        } catch (...) {}
 
         nismara::core::TelemetryState::Instance().Write([&](nismara::core::TelemetrySnapshot& s) {
             const bool is_coach = is_bus_completed || (s.job_category == "coach");
-            comp_req.job_id = s.active_job_db_id;
-            comp_req.game_id = (s.game_id == "ats" || s.game_id == "amtrucks") ? "2" : "1";
-            comp_req.game_mode = MapServerModeToGameMode(s.server_mode);
-            comp_req.job_category = is_coach ? "coach" : s.job_category;
+            const bool is_car = !is_coach && (is_car_completed || (s.job_category == "car"));
+            final_game_mode = MapServerModeToGameMode(s.server_mode);
+            s.job_category = is_coach ? "coach" : (is_car ? "car" : s.job_category);
 
-            uint32_t driven_km = 0;
-            if (s.job_driven_distance_km > 0.5f) {
-                driven_km = static_cast<uint32_t>(std::round(s.job_driven_distance_km));
-            } else if (event_dist_km > 0.5f) {
-                driven_km = static_cast<uint32_t>(std::round(event_dist_km));
-            } else if (s.job_start_odometer_km > 0.0f && s.odometer_km > s.job_start_odometer_km) {
-                driven_km = static_cast<uint32_t>(std::round(s.odometer_km - s.job_start_odometer_km));
-            } else {
-                driven_km = s.planned_distance_km;
-            }
-
-            // Cap driven distance to at most +25% of planned_distance_km
-            if (s.planned_distance_km > 0) {
-                const uint32_t max_allowed_km =
-                    std::max(1u, static_cast<uint32_t>(std::round(static_cast<float>(s.planned_distance_km) * 1.25f)));
-                if (driven_km > max_allowed_km) {
-                    driven_km = max_allowed_km;
+            if (finish_hc_status.scanned) {
+                s.hardcore_profile_scanned = true;
+                s.hc_traffic_ok = finish_hc_status.traffic_ok;
+                s.hc_fatigue_ok = finish_hc_status.fatigue_ok;
+                s.hc_police_ok = finish_hc_status.police_ok;
+                s.hc_parking_ok = finish_hc_status.parking_ok;
+                s.hc_road_events_ok = finish_hc_status.road_events_ok;
+                s.hc_rain_prob_ok = finish_hc_status.rain_prob_ok;
+                s.hc_advanced_coupling_ok = finish_hc_status.advanced_coupling_ok;
+                s.hc_fuel_simulation_ok = finish_hc_status.fuel_simulation_ok;
+                s.hc_air_brake_ok = finish_hc_status.air_brake_ok;
+                s.hc_forbidden_mods_found = finish_hc_status.has_forbidden_mods;
+                if (!s.hardcore_disqualified &&
+                    !AreHardcoreSettingsValid(finish_hc_status, is_coach || is_car)) {
+                    s.hardcore_disqualified = true;
+                    s.hardcore_disqualify_reason = "Pengaturan tidak sesuai saat selesai: " + finish_hc_status.GetSummaryReason(is_coach || is_car);
                 }
             }
-            comp_req.distance_km = std::max(1u, driven_km);
 
-            const int64_t now_sec = static_cast<int64_t>(std::time(nullptr));
-            comp_req.duration_seconds = (s.job_start_timestamp_sec > 0 && now_sec > s.job_start_timestamp_sec)
-                                            ? (now_sec - s.job_start_timestamp_sec)
-                                            : 60;
-            comp_req.fuel_used_liters = s.job_fuel_consumed_liters;
-            comp_req.max_speed_kmh = std::max(s.job_max_speed_kmh, s.speed_kmh);
-            comp_req.average_speed_kmh = s.job_average_speed_kmh;
-            comp_req.sustained_race_miles = s.sustained_race_miles;
-            comp_req.sustained_invalid_stats = s.sustained_invalid_stats;
-            comp_req.max_continuous_overspeed_sec = s.max_continuous_overspeed_sec;
-            comp_req.max_continuous_invalid_sec = s.max_continuous_invalid_sec;
-            comp_req.speed_grace_window_sec = s.speed_grace_limit_sec;
-            comp_req.invalid_grace_window_sec = s.invalid_grace_limit_sec;
-            comp_req.comfort_score = s.comfort_score;
-            comp_req.max_lateral_g = s.max_lateral_g;
-            comp_req.max_braking_g = s.max_braking_g;
-            comp_req.harsh_braking_count = s.harsh_braking_count;
-            comp_req.sharp_turn_count = s.sharp_turn_count;
-            comp_req.hard_accel_count = s.hard_accel_count;
+            float driven_km_f = 0.0f;
+            if (s.job_driven_distance_km > 0.5f) {
+                driven_km_f = s.job_driven_distance_km;
+            } else if (event_dist_km > 0.5f) {
+                driven_km_f = event_dist_km;
+            } else if (s.job_start_odometer_km > 0.0f && s.odometer_km > s.job_start_odometer_km) {
+                driven_km_f = s.odometer_km - s.job_start_odometer_km;
+            } else {
+                driven_km_f = static_cast<float>(s.planned_distance_km);
+            }
+
+            if (s.planned_distance_km > 0) {
+                const float max_allowed_km = std::max(1.0f, static_cast<float>(s.planned_distance_km) * 1.25f);
+                if (driven_km_f > max_allowed_km) {
+                    driven_km_f = max_allowed_km;
+                }
+            }
+            s.job_driven_distance_km = std::max(1.0f, driven_km_f);
+            s.job_max_speed_kmh = std::max(s.job_max_speed_kmh, s.speed_kmh);
 
             if (is_coach) {
                 const float final_sat = (event_pax_sat >= 0.0f) ? event_pax_sat : s.coach_satisfaction;
@@ -2059,7 +2508,7 @@ SCSAPI_VOID OnTelemetryGameplayEvent(
                 if (!s.coach_stops.empty()) {
                     auto& last_st = s.coach_stops.back();
                     if (last_st.real_time_end.empty()) {
-                        last_st.driven_distance_km = std::max(0.0f, static_cast<float>(comp_req.distance_km) - s.coach_stage_start_driven_km);
+                        last_st.driven_distance_km = std::max(0.0f, s.job_driven_distance_km - s.coach_stage_start_driven_km);
                         last_st.in_game_time_end = (last_st.arrival_actual > 0)
                             ? static_cast<int64_t>(last_st.arrival_actual)
                             : static_cast<int64_t>(s.game_time_minutes);
@@ -2072,13 +2521,6 @@ SCSAPI_VOID OnTelemetryGameplayEvent(
                         }
                     }
                 }
-                comp_req.total_passengers = s.coach_total_passengers;
-                comp_req.stops = s.coach_stops;
-                comp_req.passenger_satisfaction = std::round(final_sat * 1000.0f) / 10.0f;
-                comp_req.min_passenger_satisfaction = std::round(s.coach_min_satisfaction * 1000.0f) / 10.0f;
-            } else {
-                comp_req.passenger_satisfaction = 100.0f;
-                comp_req.min_passenger_satisfaction = 100.0f;
             }
 
             const float max_veh_wear = std::max({
@@ -2087,17 +2529,18 @@ SCSAPI_VOID OnTelemetryGameplayEvent(
                 s.wear_cabin,
                 s.wear_chassis,
                 s.wear_wheels,
+                event_vehicle_dmg,
                 s.job_accum_vehicle_damage
             });
-            const float max_trl_wear = is_coach ? 0.0f : std::max(s.wear_trailer, s.job_accum_trailer_damage);
+            const float max_trl_wear = (is_coach || is_car) ? 0.0f : std::max(s.wear_trailer, s.job_accum_trailer_damage);
             const float max_crg_wear = is_coach ? 0.0f : std::max({s.cargo_damage, event_cargo_dmg, s.job_accum_cargo_damage});
+            s.job_accum_vehicle_damage = max_veh_wear;
+            s.job_accum_trailer_damage = max_trl_wear;
+            s.job_accum_cargo_damage = max_crg_wear;
 
-            comp_req.vehicle_damage_pct = static_cast<int32_t>(std::round(max_veh_wear * 100.0f));
-            comp_req.trailer_damage_pct = static_cast<int32_t>(std::round(max_trl_wear * 100.0f));
-            comp_req.cargo_damage_pct = static_cast<int32_t>(std::round(max_crg_wear * 100.0f));
-            comp_req.in_game_revenue = (event_revenue > 0) ? static_cast<uint64_t>(event_revenue) : s.reward_payout;
+            final_in_game_rev = (event_revenue > 0) ? static_cast<uint64_t>(event_revenue) : s.reward_payout;
 
-            if (auto_park_used && !is_coach) {
+            if (auto_park_used && !is_coach && !is_car) {
                 s.hardcore_auto_park_used = true;
                 if (!s.hardcore_disqualified) {
                     s.hardcore_disqualified = true;
@@ -2105,55 +2548,14 @@ SCSAPI_VOID OnTelemetryGameplayEvent(
                 }
             }
 
-            bool is_late = false;
             if (is_coach && !s.coach_stops.empty() && s.coach_stops.back().arrival_planned > 0) {
-                is_late = (s.coach_stops.back().delay_minutes > 0);
+                final_is_late = (s.coach_stops.back().delay_minutes > 0);
             } else if (s.contract_deadline_min > 0 && s.game_time_minutes > s.contract_deadline_min) {
-                is_late = true;
+                final_is_late = true;
             }
 
-            const bool hc_profile_ok = AreSnapshotHardcoreSettingsValid(s, is_coach);
-            const bool speed_ok_for_hc = !s.sustained_race_miles && !s.sustained_invalid_stats;
-            const bool cargo_or_pax_ok = is_coach
-                ? (comp_req.passenger_satisfaction >= 60.0f)
-                : (s.cargo_mass_kg > 0.0f);
-            const bool is_hc_eligible = hc_profile_ok &&
-                                        s.hardcore_eligible_at_start &&
-                                        !s.hardcore_disqualified &&
-                                        (is_coach || !auto_park_used) &&
-                                        !s.hardcore_warp_detected &&
-                                        driven_km >= 250 &&
-                                        cargo_or_pax_ok &&
-                                        s.job_fuel_consumed_liters > 0.0f &&
-                                        speed_ok_for_hc;
-
-            comp_req.is_hardcore = is_hc_eligible;
-            comp_req.hardcore_rating = is_hc_eligible ? 5.0f : 0.0f;
-            comp_req.is_hardcore_eligible = is_hc_eligible;
-            comp_req.is_hardcore_eligible_at_start = s.hardcore_eligible_at_start;
-            comp_req.hardcore_disqualified_during_trip = s.hardcore_disqualified;
-            comp_req.hardcore_mid_trip_reason = s.hardcore_disqualify_reason;
-            comp_req.speeding_seconds = s.hardcore_speeding_seconds;
-            comp_req.rest_overdue_minutes = s.hardcore_rest_overdue_minutes;
-            comp_req.is_late = is_late;
-            comp_req.auto_park_used = auto_park_used;
-            comp_req.warp_detected = s.hardcore_warp_detected;
-            comp_req.has_forbidden_mods = s.hc_forbidden_mods_found;
-            comp_req.forbidden_mods_summary = s.hc_forbidden_mods_list;
-            comp_req.hc_traffic_ok = s.hc_traffic_ok;
-            comp_req.hc_fatigue_ok = s.hc_fatigue_ok;
-            comp_req.hc_police_ok = s.hc_police_ok;
-            comp_req.hc_parking_ok = s.hc_parking_ok;
-            comp_req.hc_road_events_ok = s.hc_road_events_ok;
-            comp_req.hc_rain_prob_ok = s.hc_rain_prob_ok;
-            comp_req.hc_advanced_coupling_ok = s.hc_advanced_coupling_ok;
-            comp_req.hc_fuel_simulation_ok = s.hc_fuel_simulation_ok;
-            comp_req.hc_air_brake_ok = s.hc_air_brake_ok;
-
-            comp_req.vehicle_in_game_id = s.truck_in_game_id;
-            comp_req.fleet_number = matched_fleet_number;
-            comp_req.fines = s.job_fines;
-            comp_req.route_path = s.job_route_points;
+            // Capture complete final snapshot for Write-Ahead Outbox BEFORE clearing state
+            final_snap = s;
 
             s.job_active = false;
             s.job_category = "truck";
@@ -2169,6 +2571,8 @@ SCSAPI_VOID OnTelemetryGameplayEvent(
             ResetSpeedAndComfortCounters(s);
 
             s.active_job_db_id.clear();
+            s.active_client_job_uuid.clear();
+            s.job_incidents.clear();
             s.job_route_points.clear();
             s.job_pending_route_points.clear();
             s.route_has_initial_point = false;
@@ -2180,18 +2584,59 @@ SCSAPI_VOID OnTelemetryGameplayEvent(
             s.last_job_status = is_coach ? "Coach Contract Completed" : "Contract Completed (job_finished)";
         });
 
-        if (nismara::core::IsCompanionAppRunning()) {
-            nismara::core::ApiClient::Instance().PostJobCompleteAsync(comp_req);
-            LogToGame(SCS_LOG_TYPE_message, "[NismaraTracker] Gameplay event: %s -> Submitting to server.", info->id);
+        nismara::core::Logger::Instance().Info(
+            "JOB",
+            "Delivered (" + std::string(info->id) + ", cat=" + final_snap.job_category +
+                ", dist=" + std::to_string(static_cast<int>(std::round(final_snap.job_driven_distance_km))) +
+                " km, autoPark=" + (auto_park_used ? "YES" : "NO") +
+                ", hcDisq=" + (final_snap.hardcore_disqualified ? ("YES: " + final_snap.hardcore_disqualify_reason) : "NO") +
+                ", profile_cfg=" + (finish_hc_status.active_config_local_path.empty() ? "none" : finish_hc_status.active_config_local_path) + ")");
+
+        if (!nismara::core::IsCompanionAppRunning()) {
+            nismara::core::Logger::Instance().Warn("GATEKEEPER", "Skipped job completion sync: Nismara Companion is not running");
+        } else {
+            const auto cfg = nismara::core::ConfigManager::Instance().GetConfig();
+            if (cfg.driver_token.empty()) {
+                nismara::core::Logger::Instance().Warn("GATEKEEPER", "Skipped job completion sync: driver_token is empty (not logged in)");
+            } else {
+                std::string out_uuid;
+                if (nismara::core::LocalJobVault::Instance().FinalizeToOutbox(
+                        final_snap,
+                        cfg.driver_token,
+                        matched_fleet_number,
+                        final_game_mode,
+                        "complete",
+                        final_is_late,
+                        final_in_game_rev,
+                        auto_park_used,
+                        out_uuid)) {
+                    const int32_t pending_cnt = nismara::core::LocalJobVault::Instance().CountPendingOutbox();
+                    nismara::core::TelemetryState::Instance().Write([pending_cnt](nismara::core::TelemetrySnapshot& s) {
+                        s.pending_offline_jobs_count = pending_cnt;
+                        s.active_job_sync_status = "Mengirim hasil job ke server...";
+                    });
+                    nismara::core::ApiClient::Instance().FlushPendingOutboxAsync();
+                    LogToGame(SCS_LOG_TYPE_message, "[NismaraTracker] Gameplay event: %s -> Finalized to outbox & flushing.", info->id);
+                } else {
+                    nismara::core::Logger::Instance().Error("OUTBOX", "FinalizeToOutbox(complete) returned false; job completion was not queued");
+                }
+            }
         }
     } else if (std::strcmp(info->id, SCS_TELEMETRY_GAMEPLAY_EVENT_job_cancelled) == 0 ||
                std::strcmp(info->id, SCS_TELEMETRY_GAMEPLAY_EVENT_car_job_cancelled) == 0 ||
                std::strcmp(info->id, SCS_TELEMETRY_GAMEPLAY_EVENT_bus_job_cancelled) == 0 ||
                std::strcmp(info->id, "job_cancelled") == 0) {
-        nismara::core::JobCancelRequest cancel_req{};
+        FlushPendingCollisionIfReady(true);
+
+        const auto acc = nismara::core::TelemetryState::Instance().GetDriverAccount();
+        const std::string matched_fleet_number = ResolveFleetNumberFromAccount(acc);
+        nismara::core::TelemetrySnapshot final_snap{};
+        std::string final_game_mode = "sp";
+
         nismara::core::TelemetryState::Instance().Write([&](nismara::core::TelemetrySnapshot& s) {
-            cancel_req.job_id = s.active_job_db_id;
-            cancel_req.game_id = (s.game_id == "ats" || s.game_id == "amtrucks") ? "2" : "1";
+            final_game_mode = MapServerModeToGameMode(s.server_mode);
+            final_snap = s;
+
             s.job_active = false;
             s.job_category = "truck";
             s.coach_route_fingerprint.clear();
@@ -2206,6 +2651,8 @@ SCSAPI_VOID OnTelemetryGameplayEvent(
             ResetSpeedAndComfortCounters(s);
 
             s.active_job_db_id.clear();
+            s.active_client_job_uuid.clear();
+            s.job_incidents.clear();
             s.job_route_points.clear();
             s.job_pending_route_points.clear();
             s.route_has_initial_point = false;
@@ -2216,9 +2663,35 @@ SCSAPI_VOID OnTelemetryGameplayEvent(
             s.checkpoint_status = "None";
             s.last_job_status = "Contract Aborted (job_cancelled)";
         });
-        if (nismara::core::IsCompanionAppRunning()) {
-            nismara::core::ApiClient::Instance().PostJobCancelAsync(cancel_req);
-            LogToGame(SCS_LOG_TYPE_message, "[NismaraTracker] Gameplay event: Job Cancelled -> Submitting to server.");
+        if (!nismara::core::IsCompanionAppRunning()) {
+            nismara::core::Logger::Instance().Warn("GATEKEEPER", "Skipped job cancel sync: Nismara Companion is not running");
+        } else {
+            const auto cfg = nismara::core::ConfigManager::Instance().GetConfig();
+            if (cfg.driver_token.empty()) {
+                nismara::core::Logger::Instance().Warn("GATEKEEPER", "Skipped job cancel sync: driver_token is empty (not logged in)");
+            } else {
+                std::string out_uuid;
+                if (nismara::core::LocalJobVault::Instance().FinalizeToOutbox(
+                        final_snap,
+                        cfg.driver_token,
+                        matched_fleet_number,
+                        final_game_mode,
+                        "cancel",
+                        false,
+                        0,
+                        false,
+                        out_uuid)) {
+                    const int32_t pending_cnt = nismara::core::LocalJobVault::Instance().CountPendingOutbox();
+                    nismara::core::TelemetryState::Instance().Write([pending_cnt](nismara::core::TelemetrySnapshot& s) {
+                        s.pending_offline_jobs_count = pending_cnt;
+                        s.active_job_sync_status = "Mengirim pembatalan job...";
+                    });
+                    nismara::core::ApiClient::Instance().FlushPendingOutboxAsync();
+                    LogToGame(SCS_LOG_TYPE_message, "[NismaraTracker] Gameplay event: Job Cancelled -> Finalized to outbox & flushing.");
+                } else {
+                    nismara::core::Logger::Instance().Error("OUTBOX", "FinalizeToOutbox(cancel) returned false");
+                }
+            }
         }
     } else if (std::strcmp(info->id, "job_started") == 0) {
         nismara::core::TelemetryState::Instance().Write([](nismara::core::TelemetrySnapshot& s) {
@@ -2249,19 +2722,7 @@ SCSAPI_RESULT scs_telemetry_init(const scs_u32_t version, const scs_telemetry_in
         const auto* version_params = static_cast<const scs_telemetry_init_params_v101_t*>(params);
         g_game_log = version_params->common.log;
 
-        LogToGame(SCS_LOG_TYPE_message, "[NismaraTracker] SCS Telemetry v1.01 initialized successfully.");
-
-        // Load local configuration (nismara_config.dat)
-        try {
-            nismara::core::ConfigManager::Instance().Load();
-        } catch (...) {}
-
-        // Ensure DX11 overlay hook is active
-        try {
-            nismara::hooks::Dx11Hook::Instance().StartAsync();
-        } catch (...) {}
-
-        // Store game identity & engine version first
+        // Read game identity first so Logger initializes the correct file (plugin_ets2.log vs plugin_ats.log)
         const std::string game_id = version_params->common.game_id ? version_params->common.game_id : "unknown";
         const std::string game_name = version_params->common.game_name ? version_params->common.game_name : "SCS Game";
         const uint32_t major_ver = SCS_GET_MAJOR_VERSION(version_params->common.game_version);
@@ -2277,6 +2738,25 @@ SCSAPI_RESULT scs_telemetry_init(const scs_u32_t version, const scs_telemetry_in
                     ", SDK v1.01)");
         } catch (...) {}
 
+        LogToGame(SCS_LOG_TYPE_message, "[NismaraTracker] SCS Telemetry v1.01 initialized successfully.");
+
+        // Load local configuration (nismara_config.dat)
+        try {
+            nismara::core::ConfigManager::Instance().Load();
+            const auto loaded_cfg = nismara::core::ConfigManager::Instance().GetConfig();
+            nismara::core::Logger::Instance().Info(
+                "INIT",
+                std::string("Config loaded (token=") + (loaded_cfg.driver_token.empty() ? "missing" : "present") +
+                    ", companionRunning=" + (nismara::core::IsCompanionAppRunning() ? "yes" : "no") +
+                    ", apiBase=" + loaded_cfg.api_base_url + ")");
+        } catch (...) {}
+
+        // Ensure DX11 overlay hook & passive controller/steering wheel hotkey poller are active
+        try {
+            nismara::hooks::Dx11Hook::Instance().StartAsync();
+            nismara::hooks::ControllerHotkey::Instance().Start();
+        } catch (...) {}
+
         nismara::core::TelemetryState::Instance().Write([&](nismara::core::TelemetrySnapshot& s) {
             s.game_id = game_id;
             s.game_name = game_name;
@@ -2286,11 +2766,23 @@ SCSAPI_RESULT scs_telemetry_init(const scs_u32_t version, const scs_telemetry_in
             s.is_paused = true;
         });
 
-        // Auto-sync driver account if token is present
+        // Auto-sync driver account & flush any pending offline outbox jobs if token is present
         try {
+            const int32_t pending_cnt = nismara::core::LocalJobVault::Instance().CountPendingOutbox();
+            nismara::core::TelemetryState::Instance().Write([pending_cnt](nismara::core::TelemetrySnapshot& s) {
+                s.pending_offline_jobs_count = pending_cnt;
+            });
             if (!nismara::core::ConfigManager::Instance().GetConfig().driver_token.empty()) {
                 nismara::core::ApiClient::Instance().SyncAccountAsync();
+                if (pending_cnt > 0 && nismara::core::IsCompanionAppRunning()) {
+                    nismara::core::ApiClient::Instance().FlushPendingOutboxAsync();
+                }
             }
+        } catch (...) {}
+
+        // Start background Live Map Heartbeat thread (3s driving / 10s paused/AFK)
+        try {
+            StartLiveHeartbeatThread();
         } catch (...) {}
 
         // Start background Server & Multiplayer Detector (Singleplayer / Convoy / TruckersMP / HaulMP)
@@ -2377,6 +2869,12 @@ SCSAPI_RESULT scs_telemetry_init(const scs_u32_t version, const scs_telemetry_in
         try {
             const auto game_docs = nismara::core::ConfigManager::Instance().GetGameUserDataDirectory();
             const auto hc_status = nismara::core::ProfileValidator::ScanProfileSettings(game_docs);
+            g_last_logged_hc_summary = hc_status.GetSummaryReason(false) +
+                "|" + (hc_status.active_config_local_path.empty() ? "none" : hc_status.active_config_local_path);
+            nismara::core::Logger::Instance().Info(
+                "HARDCORE",
+                "Initial scan (" + game_docs.string() + "): " + hc_status.GetSummaryReason(false) +
+                    " | profile_cfg=" + (hc_status.active_config_local_path.empty() ? "none" : hc_status.active_config_local_path));
             nismara::core::TelemetryState::Instance().Write([&hc_status](nismara::core::TelemetrySnapshot& s) {
                 s.hardcore_profile_scanned = true;
                 s.hc_traffic_ok = hc_status.traffic_ok;
@@ -2416,11 +2914,17 @@ SCSAPI_VOID scs_telemetry_shutdown(void) {
     try {
         LogToGame(SCS_LOG_TYPE_message, "[NismaraTracker] Shutting down telemetry session.");
         nismara::core::Logger::Instance().Info("SHUTDOWN", "Telemetry session shutting down cleanly.");
+        FlushPendingCollisionIfReady(true);
+        SaveLocalVaultCheckpointNow("Sesi Ditutup (Lokal)");
+        StopLiveHeartbeatThread();
+        nismara::core::LocalJobVault::Instance().ClearMemoryState();
         nismara::core::DiscordRpc::Instance().Shutdown();
         nismara::core::ServerDetector::Instance().Shutdown();
+        nismara::hooks::ControllerHotkey::Instance().Shutdown();
         nismara::hooks::Dx11Hook::Instance().Shutdown();
         nismara::core::ApiClient::Instance().Shutdown();
         g_game_log = nullptr;
+        g_last_logged_hc_summary.clear();
         nismara::core::TelemetryState::Instance().Reset();
     } catch (...) {}
 }

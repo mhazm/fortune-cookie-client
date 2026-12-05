@@ -2,6 +2,7 @@
 #include "core/api_client.hpp"
 #include "core/companion_gate.hpp"
 #include "core/config_manager.hpp"
+#include "core/logger.hpp"
 #include "core/telemetry_state.hpp"
 #include "hooks/dx11_hook.hpp"
 #include "ui/tablet_gui.hpp"
@@ -72,7 +73,65 @@ void WndProcHook::Shutdown() {
 
     original_wndproc_ = nullptr;
     hwnd_ = nullptr;
+    capturing_keyboard_.store(false);
 }
+
+void WndProcHook::StartKeyboardCapture() {
+    capturing_keyboard_.store(true);
+}
+
+void WndProcHook::CancelKeyboardCapture() {
+    capturing_keyboard_.store(false);
+}
+
+void WndProcHook::TriggerOverlayToggle() {
+    // Gatekeeper 1: Only toggle phone if Nismara Companion App is running in the background!
+    if (!nismara::core::IsCompanionAppRunning()) {
+        if (nismara::ui::TabletGui::Instance().IsVisible()) {
+            nismara::ui::TabletGui::Instance().SetVisible(false);
+            Dx11Hook::Instance().OnOverlayVisibilityChanged(false);
+        }
+        return;
+    }
+
+    // Gatekeeper 2: Strictly restrict phone toggle to active truck cabin driving sessions!
+    if (!nismara::core::TelemetryState::Instance().IsInCabinDrivingSession()) {
+        if (nismara::ui::TabletGui::Instance().IsVisible()) {
+            nismara::ui::TabletGui::Instance().SetVisible(false);
+            Dx11Hook::Instance().OnOverlayVisibilityChanged(false);
+        }
+        return;
+    }
+
+    nismara::ui::TabletGui::Instance().ToggleVisible();
+    const bool visible = nismara::ui::TabletGui::Instance().IsVisible();
+    Dx11Hook::Instance().OnOverlayVisibilityChanged(visible);
+
+    if (visible) {
+        const auto acc = nismara::core::TelemetryState::Instance().GetDriverAccount();
+        if (acc.status == nismara::core::AccountSyncStatus::Disconnected &&
+            !nismara::core::ConfigManager::Instance().GetConfig().driver_token.empty()) {
+            nismara::core::ApiClient::Instance().SyncAccountAsync();
+        }
+    }
+}
+
+namespace {
+int CurrentModifierMask() {
+    int mask = 0;
+    if (GetAsyncKeyState(VK_CONTROL) & 0x8000) mask |= 1;
+    if (GetAsyncKeyState(VK_MENU) & 0x8000) mask |= 2;
+    if (GetAsyncKeyState(VK_SHIFT) & 0x8000) mask |= 4;
+    return mask;
+}
+
+bool IsPureModifierVk(int vk) {
+    return vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL ||
+           vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU ||
+           vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT ||
+           vk == VK_LWIN || vk == VK_RWIN;
+}
+} // namespace
 
 LRESULT CALLBACK WndProcHook::HookedWndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
     auto& self = WndProcHook::Instance();
@@ -85,43 +144,66 @@ LRESULT CALLBACK WndProcHook::HookedWndProc(HWND hWnd, UINT uMsg, WPARAM wParam,
         return SafeCallWindowProc(self.original_wndproc_, self.is_unicode_, hWnd, uMsg, wParam, lParam);
     }
 
-    // Check toggle hotkey (Default: VK_F11) on key-down without auto-repeat
-    if (uMsg == WM_KEYDOWN || uMsg == WM_SYSKEYDOWN) {
-        const int hotkey_vk = nismara::core::ConfigManager::Instance().GetConfig().toggle_hotkey_vk;
-        const bool is_repeat = (lParam & (1LL << 30)) != 0;
-        if (static_cast<int>(wParam) == hotkey_vk && !is_repeat) {
-            // Gatekeeper 1: Only toggle phone if Nismara Companion App is running in the background!
-            // If Companion is not active, pressing F11 does nothing.
-            if (!nismara::core::IsCompanionAppRunning()) {
-                if (nismara::ui::TabletGui::Instance().IsVisible()) {
-                    nismara::ui::TabletGui::Instance().SetVisible(false);
-                    Dx11Hook::Instance().OnOverlayVisibilityChanged(false);
-                }
+    // Handle keyboard/mouse side-button capture mode (when driver clicks "Ubah Tombol" inside Phone Settings)
+    if (self.capturing_keyboard_.load()) {
+        if (uMsg == WM_KEYDOWN || uMsg == WM_SYSKEYDOWN) {
+            const int vk = static_cast<int>(wParam);
+            if (vk == VK_ESCAPE) {
+                self.capturing_keyboard_.store(false);
                 return 0;
             }
-
-            // Gatekeeper 2: Strictly restrict phone toggle to active truck cabin driving sessions!
-            // Disallowed in Main Menu, Loading Screens, or when Paused.
-            if (!nismara::core::TelemetryState::Instance().IsInCabinDrivingSession()) {
-                if (nismara::ui::TabletGui::Instance().IsVisible()) {
-                    nismara::ui::TabletGui::Instance().SetVisible(false);
-                    Dx11Hook::Instance().OnOverlayVisibilityChanged(false);
-                }
+            if (!IsPureModifierVk(vk)) {
+                const int mod = CurrentModifierMask();
+                nismara::core::ConfigManager::Instance().SetToggleHotkey(vk, mod);
+                nismara::core::ConfigManager::Instance().Save();
+                nismara::core::Logger::Instance().Info(
+                    "INPUT",
+                    "Captured keyboard hotkey: " + nismara::core::ConfigManager::FormatHotkeyLabel(vk, mod));
+                self.capturing_keyboard_.store(false);
                 return 0;
-            }
-
-            nismara::ui::TabletGui::Instance().ToggleVisible();
-            const bool visible = nismara::ui::TabletGui::Instance().IsVisible();
-            Dx11Hook::Instance().OnOverlayVisibilityChanged(visible);
-
-            if (visible) {
-                const auto acc = nismara::core::TelemetryState::Instance().GetDriverAccount();
-                if (acc.status == nismara::core::AccountSyncStatus::Disconnected &&
-                    !nismara::core::ConfigManager::Instance().GetConfig().driver_token.empty()) {
-                    nismara::core::ApiClient::Instance().SyncAccountAsync();
-                }
             }
             return 0;
+        }
+        if (uMsg == WM_XBUTTONDOWN) {
+            const WORD xbtn = GET_XBUTTON_WPARAM(wParam);
+            const int vk = (xbtn == XBUTTON2) ? VK_XBUTTON2 : VK_XBUTTON1;
+            const int mod = CurrentModifierMask();
+            nismara::core::ConfigManager::Instance().SetToggleHotkey(vk, mod);
+            nismara::core::ConfigManager::Instance().Save();
+            nismara::core::Logger::Instance().Info(
+                "INPUT",
+                "Captured mouse hotkey: " + nismara::core::ConfigManager::FormatHotkeyLabel(vk, mod));
+            self.capturing_keyboard_.store(false);
+            return 0;
+        }
+    }
+
+    // Check toggle hotkey (Keyboard + optional Ctrl/Alt/Shift modifiers, Default: VK_F11)
+    if (uMsg == WM_KEYDOWN || uMsg == WM_SYSKEYDOWN) {
+        const auto cfg = nismara::core::ConfigManager::Instance().GetConfig();
+        const bool is_repeat = (lParam & (1LL << 30)) != 0;
+        if (static_cast<int>(wParam) == cfg.toggle_hotkey_vk && !is_repeat) {
+            const int cur_mod = CurrentModifierMask();
+            if ((cfg.toggle_hotkey_mod == 0 && cur_mod == 0) ||
+                (cfg.toggle_hotkey_mod != 0 && cur_mod == cfg.toggle_hotkey_mod)) {
+                self.TriggerOverlayToggle();
+                return 0;
+            }
+        }
+    }
+
+    // Also support Mouse Side Buttons (Mouse 4 / Mouse 5) if configured as toggle hotkey
+    if (uMsg == WM_XBUTTONDOWN) {
+        const auto cfg = nismara::core::ConfigManager::Instance().GetConfig();
+        const WORD xbtn = GET_XBUTTON_WPARAM(wParam);
+        const int vk = (xbtn == XBUTTON2) ? VK_XBUTTON2 : VK_XBUTTON1;
+        if (vk == cfg.toggle_hotkey_vk) {
+            const int cur_mod = CurrentModifierMask();
+            if ((cfg.toggle_hotkey_mod == 0 && cur_mod == 0) ||
+                (cfg.toggle_hotkey_mod != 0 && cur_mod == cfg.toggle_hotkey_mod)) {
+                self.TriggerOverlayToggle();
+                return 0;
+            }
         }
     }
 

@@ -1,5 +1,6 @@
 #include "core/server_detector.hpp"
 #include "core/config_manager.hpp"
+#include "core/logger.hpp"
 #include "core/telemetry_state.hpp"
 
 #include <winsock2.h>
@@ -371,13 +372,12 @@ void ServerDetector::PerformScan() {
     }
 
     bool convoy_session_active = false;
-    bool physx_mp_server_running = false;
     bool log_mounts_haulmp = false;
     bool log_trucky_says_tmp = false;
     std::string last_mp_log_line = "No [mp] log entry found";
 
     if (!game_log_path.empty()) {
-        const std::string log_tail = ReadFileTailShared(game_log_path, 65536);
+        const std::string log_tail = ReadFileTailShared(game_log_path, 524288);
         if (!log_tail.empty()) {
             std::istringstream iss(log_tail);
             std::string line;
@@ -387,7 +387,6 @@ void ServerDetector::PerformScan() {
             }
 
             bool decided_convoy_state = false;
-            bool decided_physx_state = false;
 
             for (auto it = lines.rbegin(); it != lines.rend(); ++it) {
                 if (it->empty()) {
@@ -411,41 +410,32 @@ void ServerDetector::PerformScan() {
                     log_trucky_says_tmp = true;
                 }
 
-                // Track `[physx] @0: Starting server.` vs `Stopping server.` (used by Convoy & HaulMP sessions)
-                if (!decided_physx_state) {
-                    if (low.find("[physx] @0: stopping server") != std::string::npos ||
-                        low.find("[bullet] stopping server") != std::string::npos) {
-                        physx_mp_server_running = false;
-                        decided_physx_state = true;
-                    } else if (low.find("[physx] @0: starting server") != std::string::npos ||
-                               low.find("[bullet] starting server") != std::string::npos) {
-                        physx_mp_server_running = true;
-                        decided_physx_state = true;
-                        if (last_mp_log_line == "No [mp] log entry found") {
-                            last_mp_log_line = *it;
-                        }
-                    }
-                }
-
-                // Check SCS Official Convoy `[mp]` log entries
+                // Check SCS Official Convoy `[mp]` log entries (never use [bullet]/[physx] Starting server,
+                // because the local physics server always runs in Singleplayer too!)
                 if (low.find("[mp]") != std::string::npos) {
                     if (last_mp_log_line == "No [mp] log entry found") {
                         last_mp_log_line = *it;
                     }
                     if (!decided_convoy_state) {
                         if (low.find("session ended") != std::string::npos ||
+                            low.find("session closed") != std::string::npos ||
+                            low.find("session closing") != std::string::npos ||
+                            low.find("session closure") != std::string::npos ||
+                            low.find("connection closed") != std::string::npos ||
                             low.find("disconnected") != std::string::npos ||
                             low.find("leaving") != std::string::npos ||
                             low.find("shutdown") != std::string::npos ||
                             low.find("closed") != std::string::npos ||
-                            low.find("left") != std::string::npos) {
+                            low.find("left") != std::string::npos ||
+                            low.find("failed") != std::string::npos) {
                             convoy_session_active = false;
                             decided_convoy_state = true;
-                        } else if (low.find("session") != std::string::npos ||
+                        } else if (low.find("session running") != std::string::npos ||
+                                   low.find("session started") != std::string::npos ||
+                                   low.find("session created") != std::string::npos ||
                                    low.find("connected") != std::string::npos ||
                                    low.find("joining") != std::string::npos ||
                                    low.find("lobby") != std::string::npos ||
-                                   low.find("server") != std::string::npos ||
                                    low.find("host") != std::string::npos ||
                                    low.find("player") != std::string::npos) {
                             convoy_session_active = true;
@@ -501,18 +491,15 @@ void ServerDetector::PerformScan() {
     // 6. Authoritative Priority Classification:
     //    Priority 1: HaulMP (haulmp_stub.dll / haulmp_ui.scs mounted)
     //    Priority 2: TruckersMP (core_ets2mp.dll / core_atsmp.dll)
-    //    Priority 3: SCS Official Convoy ([mp] session or vanilla PhysX server without HaulMP)
+    //    Priority 3: SCS Official Convoy (explicit `[MP]` session in game.log.txt)
     //    Priority 4: Singleplayer
     std::string final_mode = "Singleplayer";
-    std::string final_name = "Offline / Standard Career";
+    std::string final_name{};
     std::string final_source = "No Multiplayer Hooks Active";
 
     if (has_haulmp_dll || cmd_has_haulmp || log_mounts_haulmp) {
         final_mode = "HaulMP";
-        final_name = "HaulMP";
-        if (!net_info.remote_endpoints.empty()) {
-            final_name += " [" + net_info.remote_endpoints + "]";
-        }
+        final_name.clear(); // Resolved cleanly to "Europe 1" / "Traffic 1" / "Events" by tracker server
         if (has_haulmp_dll) {
             final_source = "DLL Injected: " + detected_haulmp_dll_name;
         } else if (log_mounts_haulmp) {
@@ -522,19 +509,16 @@ void ServerDetector::PerformScan() {
         }
     } else if (has_truckersmp_dll || cmd_has_truckersmp || log_trucky_says_tmp) {
         final_mode = "TruckersMP";
-        final_name = tmp_server_name;
-        if (!net_info.remote_endpoints.empty()) {
-            final_name += " [" + net_info.remote_endpoints + "]";
-        }
+        final_name = (tmp_server_name == "TruckersMP Server") ? "" : tmp_server_name;
         if (has_truckersmp_dll) {
             final_source = "DLL Injected: " + detected_tmp_dll_name;
         } else {
             final_source = "TruckersMP Client Hook";
         }
-    } else if (convoy_session_active || physx_mp_server_running) {
+    } else if (convoy_session_active) {
         final_mode = "SCS Convoy";
-        final_name = "Official Convoy Multiplayer";
-        final_source = convoy_session_active ? "game.log [mp] Session" : "PhysX Convoy Server Active";
+        final_name.clear();
+        final_source = "game.log [mp] Session";
     }
 
     // Format Custom Modules list for the Debug Widget
@@ -548,6 +532,15 @@ void ServerDetector::PerformScan() {
             }
             modules_str += custom_modules[i];
         }
+    }
+
+    static std::string last_logged_mode_key;
+    const std::string mode_key = final_mode + "|" + final_source;
+    if (mode_key != last_logged_mode_key) {
+        last_logged_mode_key = mode_key;
+        Logger::Instance().Info(
+            "SERVER",
+            "Detected mode: " + final_mode + " | Name: " + final_name + " | Source: " + final_source);
     }
 
     TelemetryState::Instance().Write([&](TelemetrySnapshot& s) {

@@ -17,6 +17,16 @@ declare global {
       setAutoLock?: (enabled: boolean) => void;
       setFrameColor?: (colorIdx: number) => void;
       setWallpaper?: (presetIdx: number) => void;
+      setWallpaperSpec?: (target: string, spec: string) => void;
+      downloadWallpaperUrl?: (url: string, target: string) => void;
+      requestClipboardText?: () => void;
+      deleteCustomWallpaper?: (filename: string) => void;
+      startKeyboardCapture?: () => void;
+      cancelKeyboardCapture?: () => void;
+      resetKeyboardHotkey?: () => void;
+      startControllerCapture?: () => void;
+      cancelControllerCapture?: () => void;
+      clearControllerBind?: () => void;
       on?: (event: string, callback: (data: string) => void) => void;
     };
   }

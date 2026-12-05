@@ -134,8 +134,14 @@ void ConfigManager::ResolvePluginDirectory() {
     }
 
     companion_data_dir_ = companion_root / L"data";
+    jobs_vault_dir_ = companion_data_dir_ / L"jobs";
+    pending_jobs_dir_ = companion_data_dir_ / L"pending_jobs";
+    quarantine_jobs_dir_ = companion_data_dir_ / L"quarantine_jobs";
     companion_logs_dir_ = companion_root / L"logs";
     std::filesystem::create_directories(companion_data_dir_, ec);
+    std::filesystem::create_directories(jobs_vault_dir_, ec);
+    std::filesystem::create_directories(pending_jobs_dir_, ec);
+    std::filesystem::create_directories(quarantine_jobs_dir_, ec);
     std::filesystem::create_directories(companion_logs_dir_, ec);
 
     config_path_ = companion_data_dir_ / L"config.dat";
@@ -245,6 +251,16 @@ bool ConfigManager::Load() {
                     } catch (...) {
                         config_.toggle_hotkey_vk = VK_F11;
                     }
+                } else if (key == "toggle_hotkey_mod") {
+                    try {
+                        config_.toggle_hotkey_mod = std::stoi(value) & 0x7;
+                    } catch (...) {
+                        config_.toggle_hotkey_mod = 0;
+                    }
+                } else if (key == "toggle_controller_bind") {
+                    config_.toggle_controller_bind = value;
+                } else if (key == "toggle_controller_label") {
+                    config_.toggle_controller_label = value;
                 } else if (key == "overlay_start_visible") {
                     config_.overlay_start_visible = (value == "1" || value == "true");
                 } else if (key == "lockscreen_wallpaper" && !value.empty()) {
@@ -360,6 +376,9 @@ bool ConfigManager::Save() const {
     file << "# Nismara Companion Configuration\n";
     file << "steam_id=" << config_.steam_id << "\n";
     file << "toggle_hotkey_vk=" << config_.toggle_hotkey_vk << "\n";
+    file << "toggle_hotkey_mod=" << config_.toggle_hotkey_mod << "\n";
+    file << "toggle_controller_bind=" << config_.toggle_controller_bind << "\n";
+    file << "toggle_controller_label=" << config_.toggle_controller_label << "\n";
     file << "overlay_start_visible=" << (config_.overlay_start_visible ? 1 : 0) << "\n";
     file << "lockscreen_wallpaper=" << config_.lockscreen_wallpaper << "\n";
     file << "homescreen_wallpaper=" << config_.homescreen_wallpaper << "\n";
@@ -421,6 +440,110 @@ void ConfigManager::SetAutoLockOnClose(bool auto_lock) {
     config_.auto_lock_on_close = auto_lock;
 }
 
+void ConfigManager::SetToggleHotkey(int vk, int mod) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    config_.toggle_hotkey_vk = (vk > 0 && vk < 256) ? vk : VK_F11;
+    config_.toggle_hotkey_mod = mod & 0x7;
+}
+
+void ConfigManager::SetToggleControllerBind(const std::string& bind, const std::string& label) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    config_.toggle_controller_bind = Trim(bind);
+    config_.toggle_controller_label = Trim(label);
+}
+
+bool ConfigManager::ReloadIfModified() {
+    static std::filesystem::file_time_type last_seen_mtime{};
+    static bool has_seen = false;
+    std::filesystem::path cfg_path;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        cfg_path = config_path_;
+    }
+    if (cfg_path.empty()) return false;
+
+    std::error_code ec;
+    if (!std::filesystem::exists(cfg_path, ec)) return false;
+    const auto wt = std::filesystem::last_write_time(cfg_path, ec);
+    if (ec) return false;
+    if (!has_seen) {
+        last_seen_mtime = wt;
+        has_seen = true;
+        return false;
+    }
+    if (wt == last_seen_mtime) {
+        return false;
+    }
+    last_seen_mtime = wt;
+    return Load();
+}
+
+std::string ConfigManager::FormatHotkeyLabel(int vk, int mod) {
+    std::string prefix;
+    if (mod & 1) prefix += "Ctrl + ";
+    if (mod & 2) prefix += "Alt + ";
+    if (mod & 4) prefix += "Shift + ";
+
+    std::string key_name;
+    if (vk >= VK_F1 && vk <= VK_F24) {
+        key_name = "F" + std::to_string(vk - VK_F1 + 1);
+    } else if (vk >= 'A' && vk <= 'Z') {
+        key_name = std::string(1, static_cast<char>(vk));
+    } else if (vk >= '0' && vk <= '9') {
+        key_name = std::string(1, static_cast<char>(vk));
+    } else if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) {
+        key_name = "Numpad " + std::to_string(vk - VK_NUMPAD0);
+    } else {
+        switch (vk) {
+            case VK_XBUTTON1: key_name = "Mouse 4"; break;
+            case VK_XBUTTON2: key_name = "Mouse 5"; break;
+            case VK_MBUTTON:  key_name = "Mouse Tengah"; break;
+            case VK_INSERT:   key_name = "Insert"; break;
+            case VK_DELETE:   key_name = "Delete"; break;
+            case VK_HOME:     key_name = "Home"; break;
+            case VK_END:      key_name = "End"; break;
+            case VK_PRIOR:    key_name = "Page Up"; break;
+            case VK_NEXT:     key_name = "Page Down"; break;
+            case VK_TAB:      key_name = "Tab"; break;
+            case VK_SPACE:    key_name = "Spasi"; break;
+            case VK_PAUSE:    key_name = "Pause"; break;
+            case VK_SCROLL:   key_name = "Scroll Lock"; break;
+            case VK_OEM_3:    key_name = "`"; break;
+            case VK_OEM_MINUS: key_name = "-"; break;
+            case VK_OEM_PLUS: key_name = "="; break;
+            case VK_OEM_4:    key_name = "["; break;
+            case VK_OEM_6:    key_name = "]"; break;
+            case VK_OEM_5:    key_name = "\\"; break;
+            case VK_OEM_1:    key_name = ";"; break;
+            case VK_OEM_7:    key_name = "'"; break;
+            case VK_OEM_COMMA: key_name = ","; break;
+            case VK_OEM_PERIOD: key_name = "."; break;
+            case VK_OEM_2:    key_name = "/"; break;
+            case VK_MULTIPLY: key_name = "Numpad *"; break;
+            case VK_ADD:      key_name = "Numpad +"; break;
+            case VK_SUBTRACT: key_name = "Numpad -"; break;
+            case VK_DECIMAL:  key_name = "Numpad ."; break;
+            case VK_DIVIDE:   key_name = "Numpad /"; break;
+            default: {
+                UINT scan = MapVirtualKeyW(static_cast<UINT>(vk), MAPVK_VK_TO_VSC);
+                wchar_t buf[64] = {0};
+                if (scan != 0 && GetKeyNameTextW(static_cast<LONG>(scan << 16), buf, 64) > 0) {
+                    int n = WideCharToMultiByte(CP_UTF8, 0, buf, -1, nullptr, 0, nullptr, nullptr);
+                    if (n > 1) {
+                        key_name.resize(static_cast<size_t>(n - 1));
+                        WideCharToMultiByte(CP_UTF8, 0, buf, -1, key_name.data(), n, nullptr, nullptr);
+                    }
+                }
+                if (key_name.empty()) {
+                    key_name = "Tombol " + std::to_string(vk);
+                }
+                break;
+            }
+        }
+    }
+    return prefix + key_name;
+}
+
 std::filesystem::path ConfigManager::GetConfigFilePath() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return config_path_;
@@ -444,6 +567,21 @@ std::filesystem::path ConfigManager::GetHeartbeatFilePath() const {
 std::filesystem::path ConfigManager::GetCompanionDataDirectory() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return companion_data_dir_;
+}
+
+std::filesystem::path ConfigManager::GetJobsVaultDirectory() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return jobs_vault_dir_;
+}
+
+std::filesystem::path ConfigManager::GetPendingJobsDirectory() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return pending_jobs_dir_;
+}
+
+std::filesystem::path ConfigManager::GetQuarantineJobsDirectory() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return quarantine_jobs_dir_;
 }
 
 std::filesystem::path ConfigManager::GetCompanionLogsDirectory() const {

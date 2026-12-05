@@ -1,5 +1,6 @@
 #include "hooks/dx11_hook.hpp"
 #include "hooks/wndproc_hook.hpp"
+#include "core/logger.hpp"
 #include "ui/tablet_gui.hpp"
 #include "ui/texture_manager.hpp"
 #include "ui/web_surface_bridge.hpp"
@@ -255,19 +256,27 @@ void Dx11Hook::WorkerThreadProc() {
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
         }
 
-        if (stop_requested_.load() || present_addr == nullptr) {
+        if (stop_requested_.load()) {
+            return;
+        }
+        if (present_addr == nullptr) {
+            core::Logger::Instance().Error("DX11", "Failed to extract IDXGISwapChain VTable after 10 attempts (overlay disabled)");
             return;
         }
 
-        if (MH_Initialize() != MH_OK) {
+        const MH_STATUS init_st = MH_Initialize();
+        if (init_st != MH_OK) {
+            core::Logger::Instance().Error("DX11", "MH_Initialize failed (status=" + std::to_string(static_cast<int>(init_st)) + ")");
             return;
         }
 
         // 1. Hook IDXGISwapChain::Present and IDXGISwapChain::ResizeBuffers
-        if (MH_CreateHook(
+        const MH_STATUS present_st = MH_CreateHook(
                 present_addr,
                 reinterpret_cast<LPVOID>(&Dx11Hook::HookedPresent),
-                reinterpret_cast<LPVOID*>(&original_present_)) != MH_OK) {
+                reinterpret_cast<LPVOID*>(&original_present_));
+        if (present_st != MH_OK) {
+            core::Logger::Instance().Error("DX11", "MH_CreateHook(Present) failed (status=" + std::to_string(static_cast<int>(present_st)) + ")");
             MH_Uninitialize();
             return;
         }
@@ -306,7 +315,9 @@ void Dx11Hook::WorkerThreadProc() {
         void* di_unacquire_addr = nullptr;
         void* di_get_state_addr = nullptr;
         void* di_get_data_addr = nullptr;
+        bool dinput_hooked = false;
         if (ExtractDirectInputVTable(&di_acquire_addr, &di_unacquire_addr, &di_get_state_addr, &di_get_data_addr)) {
+            dinput_hooked = true;
             original_di_unacquire_ = reinterpret_cast<DIUnacquireFn>(di_unacquire_addr);
 
             if (di_acquire_addr != nullptr) {
@@ -329,13 +340,23 @@ void Dx11Hook::WorkerThreadProc() {
             }
         }
 
-        if (MH_EnableHook(MH_ALL_HOOKS) == MH_OK) {
+        const MH_STATUS enable_st = MH_EnableHook(MH_ALL_HOOKS);
+        if (enable_st == MH_OK) {
             hook_installed_.store(true);
+            core::Logger::Instance().Info(
+                "DX11",
+                std::string("Overlay hooks installed (Present=ok, ResizeBuffers=") +
+                    (resize_addr != nullptr ? "ok" : "none") +
+                    ", DirectInput8=" + (dinput_hooked ? "ok" : "skipped") + ")");
         } else {
+            core::Logger::Instance().Error("DX11", "MH_EnableHook failed (status=" + std::to_string(static_cast<int>(enable_st)) + ")");
             MH_Uninitialize();
         }
     } catch (...) {
         // Must never allow background thread exception to terminate host game
+        try {
+            core::Logger::Instance().Error("DX11", "Unexpected exception inside DX11 hook worker thread");
+        } catch (...) {}
     }
 }
 

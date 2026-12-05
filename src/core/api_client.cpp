@@ -2,12 +2,13 @@
 #include "core/client_security.hpp"
 #include "core/config_manager.hpp"
 #include "core/discord_rpc.hpp"
+#include "core/local_job_vault.hpp"
 #include "core/logger.hpp"
 #include "core/telemetry_state.hpp"
 #include "ui/texture_manager.hpp"
 
 #ifndef NISMARA_VERSION
-#define NISMARA_VERSION "1.0.4-beta"
+#define NISMARA_VERSION "1.0.5-beta"
 #endif
 
 #include <windows.h>
@@ -392,6 +393,7 @@ void ApiClient::PostJobStartAsync(const JobStartRequest& req) {
     });
 
     nlohmann::json body = {
+        {"clientJobUuid", req.client_job_uuid},
         {"gameId", req.game_id},
         {"gameMode", req.game_mode},
         {"marketType", req.market_type},
@@ -678,144 +680,349 @@ void ApiClient::PostLiveTelemetryAsync(const LiveTelemetryRequest& req) {
 void ApiClient::EmergencyFlushCheckpoint() {
     try {
         const auto snap = TelemetryState::Instance().GetSnapshot();
-        if (snap.active_job_db_id.empty()) {
+        if (!snap.job_active && !LocalJobVault::Instance().HasActiveJob()) {
             return;
         }
-
         const auto cfg = ConfigManager::Instance().GetConfig();
         if (cfg.driver_token.empty()) {
             return;
         }
-
-        nlohmann::json body = {
-            {"jobId", snap.active_job_db_id},
-            {"emergency", true},
-            {"gameId", (snap.game_id == "ats" || snap.game_id == "amtrucks") ? "2" : "1"},
-            {"jobCategory", snap.job_category},
-            {"currentStage", snap.coach_current_stage},
-            {"stops", SerializeCoachStops(snap.coach_stops)},
-            {"passengerSatisfaction", snap.coach_satisfaction * 100.0f},
-            {"minPassengerSatisfaction", snap.coach_min_satisfaction * 100.0f},
-            {"averageSpeedKmh", snap.job_average_speed_kmh},
-            {"speedCompliance", {
-                {"sustainedRaceMiles", snap.sustained_race_miles},
-                {"sustainedInvalidStats", snap.sustained_invalid_stats},
-                {"maxContinuousOverspeedSec", snap.max_continuous_overspeed_sec},
-                {"maxContinuousInvalidSec", snap.max_continuous_invalid_sec}
-            }},
-            {"comfort", {
-                {"comfortScore", snap.comfort_score},
-                {"maxLateralG", snap.max_lateral_g},
-                {"maxBrakingG", snap.max_braking_g},
-                {"harshBrakingCount", snap.harsh_braking_count},
-                {"sharpTurnCount", snap.sharp_turn_count},
-                {"hardAccelCount", snap.hard_accel_count}
-            }},
-            {"drivenDistanceKm", snap.job_driven_distance_km},
-            {"fuelUsedLiters", snap.job_fuel_consumed_liters},
-            {"maxSpeedKmh", snap.job_max_speed_kmh},
-            {"accumVehicleDamage", snap.job_accum_vehicle_damage},
-            {"accumTrailerDamage", snap.job_accum_trailer_damage},
-            {"accumCargoDamage", snap.job_accum_cargo_damage},
-            {"lastPosX", snap.pos_x},
-            {"lastPosY", snap.pos_y},
-            {"lastPosZ", snap.pos_z},
-            {"hardcoreDisqualified", snap.hardcore_disqualified},
-            {"hardcoreDisqualifyReason", snap.hardcore_disqualify_reason}
-        };
-
-        const int64_t now_sec = static_cast<int64_t>(std::time(nullptr));
-        body["durationSeconds"] = (snap.job_start_timestamp_sec > 0 && now_sec > snap.job_start_timestamp_sec)
-                                      ? (now_sec - snap.job_start_timestamp_sec)
-                                      : 60;
-
-        auto fines_arr = nlohmann::json::array();
-        for (const auto& [off, amt] : snap.job_fines) {
-            fines_arr.push_back({{"offence", off}, {"amount", amt}});
+        std::string fleet_number;
+        const auto acc = TelemetryState::Instance().GetDriverAccount();
+        if (acc.active_fleet_index >= 0 &&
+            static_cast<size_t>(acc.active_fleet_index) < acc.fleets.size()) {
+            fleet_number = acc.fleets[static_cast<size_t>(acc.active_fleet_index)].fleet_number;
         }
-        body["fines"] = fines_arr;
+        std::string game_mode = "sp";
+        if (snap.server_mode == "TruckersMP") game_mode = "truckersmp";
+        else if (snap.server_mode == "HaulMP") game_mode = "haulmp";
+        else if (snap.server_mode == "SCS Convoy") game_mode = "convoy";
 
-        if (!snap.job_pending_route_points.empty()) {
-            auto pts_arr = nlohmann::json::array();
-            for (const auto& pt : snap.job_pending_route_points) {
-                pts_arr.push_back({{"x", pt.x}, {"z", pt.z}, {"spd", pt.spd}});
-            }
-            body["newRoutePoints"] = pts_arr;
+        // Fast ~1ms atomic local black-box flush (works 100% offline & crash-safe)
+        LocalJobVault::Instance().AppendCheckpoint(snap, cfg.driver_token, fleet_number, game_mode);
+    } catch (...) {}
+}
+
+void ApiClient::FlushPendingOutboxAsync() {
+    if (shutting_down_.load() || is_flushing_outbox_.load()) {
+        return;
+    }
+    const auto cfg = ConfigManager::Instance().GetConfig();
+    if (cfg.driver_token.empty()) {
+        return;
+    }
+    const int32_t pending = LocalJobVault::Instance().CountPendingOutbox();
+    TelemetryState::Instance().Write([pending](TelemetrySnapshot& s) {
+        s.pending_offline_jobs_count = pending;
+    });
+    if (pending <= 0) {
+        return;
+    }
+
+    is_flushing_outbox_.store(true);
+    EnqueueTask([this]() {
+        ExecuteOutboxFlushWorker();
+    });
+}
+
+void ApiClient::ExecuteOutboxFlushWorker() {
+    struct ScopeGuard {
+        std::atomic<bool>& flag;
+        ~ScopeGuard() { flag.store(false); }
+    } guard{is_flushing_outbox_};
+
+    try {
+        const auto cfg = ConfigManager::Instance().GetConfig();
+        if (cfg.driver_token.empty() || cfg.api_base_url.empty()) {
+            return;
         }
 
-        const std::string json_body = body.dump();
-        const std::string full_url = cfg.api_base_url + "/api/tracker/jobs/checkpoint";
+        // Cross-process lock so Plugin and Nismara Companion never upload the same file simultaneously
+        ScopedOutboxSyncLock sync_lock;
+        if (!sync_lock.IsLocked()) {
+            return;
+        }
+
+        const auto entries = LocalJobVault::Instance().LoadPendingOutbox(cfg.driver_token);
+        if (entries.empty()) {
+            TelemetryState::Instance().Write([](TelemetrySnapshot& s) {
+                s.pending_offline_jobs_count = 0;
+            });
+            return;
+        }
+
+        Logger::Instance().Info("OUTBOX", "Flushing " + std::to_string(entries.size()) + " pending offline job(s)...");
+
+        const std::string endpoint = "/api/tracker/jobs/sync-offline";
+        const std::string full_url = cfg.api_base_url + endpoint;
         const std::wstring wide_url = Utf8ToWide(full_url);
 
-        URL_COMPONENTS url_comp{};
+        URL_COMPONENTS url_comp = {};
         url_comp.dwStructSize = sizeof(url_comp);
         wchar_t host_name[256] = {0};
-        wchar_t url_path[1024] = {0};
+        wchar_t url_path[512] = {0};
         url_comp.lpszHostName = host_name;
-        url_comp.dwHostNameLength = 256;
+        url_comp.dwHostNameLength = static_cast<DWORD>(std::size(host_name));
         url_comp.lpszUrlPath = url_path;
-        url_comp.dwUrlPathLength = 1024;
+        url_comp.dwUrlPathLength = static_cast<DWORD>(std::size(url_path));
 
         if (!WinHttpCrackUrl(wide_url.c_str(), static_cast<DWORD>(wide_url.size()), 0, &url_comp)) {
             return;
         }
 
-        HINTERNET h_session = WinHttpOpen(
-            L"NismaraTracker/1.0 (Windows x64; Emergency Flush)",
-            WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-            WINHTTP_NO_PROXY_NAME,
-            WINHTTP_NO_PROXY_BYPASS,
-            0);
-        if (!h_session) return;
+        bool any_synced = false;
+        for (const auto& entry : entries) {
+            if (shutting_down_.load()) break;
 
-        // Tight 1.5 second timeout during emergency process crash
-        WinHttpSetTimeouts(h_session, 1500, 1500, 1500, 1500);
+            HINTERNET h_session = WinHttpOpen(
+                L"NismaraTracker/1.0 (Windows x64; Outbox Sync)",
+                WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                WINHTTP_NO_PROXY_NAME,
+                WINHTTP_NO_PROXY_BYPASS,
+                0);
+            if (!h_session) break;
 
-        HINTERNET h_connect = WinHttpConnect(h_session, host_name, url_comp.nPort, 0);
-        if (!h_connect) {
-            WinHttpCloseHandle(h_session);
-            return;
-        }
+            WinHttpSetTimeouts(h_session, 5000, 5000, 15000, 15000);
 
-        const DWORD request_flags = (url_comp.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
-        HINTERNET h_request = WinHttpOpenRequest(
-            h_connect,
-            L"POST",
-            url_path,
-            nullptr,
-            WINHTTP_NO_REFERER,
-            WINHTTP_DEFAULT_ACCEPT_TYPES,
-            request_flags);
+            HINTERNET h_connect = WinHttpConnect(h_session, host_name, url_comp.nPort, 0);
+            if (!h_connect) {
+                const DWORD err = GetLastError();
+                WinHttpCloseHandle(h_session);
+                Logger::Instance().Warn("OUTBOX", "WinHttpConnect failed for " + entry.client_job_uuid + " (err=" + std::to_string(err) + "); kept in local outbox");
+                TelemetryState::Instance().Write([](TelemetrySnapshot& s) {
+                    s.is_offline_mode = true;
+                    s.active_job_sync_status = "Tersimpan Lokal (Offline)";
+                });
+                break;
+            }
 
-        if (!h_request) {
+            const DWORD request_flags = (url_comp.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
+            HINTERNET h_request = WinHttpOpenRequest(
+                h_connect,
+                L"POST",
+                url_path,
+                nullptr,
+                WINHTTP_NO_REFERER,
+                WINHTTP_DEFAULT_ACCEPT_TYPES,
+                request_flags);
+            if (!h_request) {
+                WinHttpCloseHandle(h_connect);
+                WinHttpCloseHandle(h_session);
+                break;
+            }
+
+            const std::wstring headers = security::BuildSignedHeadersW(
+                "POST",
+                endpoint,
+                entry.json_payload,
+                cfg.driver_token,
+                NISMARA_VERSION,
+                {},
+                ResolveActiveGameLabel());
+
+            BOOL send_ok = WinHttpSendRequest(
+                h_request,
+                headers.c_str(),
+                static_cast<DWORD>(headers.size()),
+                const_cast<char*>(entry.json_payload.data()),
+                static_cast<DWORD>(entry.json_payload.size()),
+                static_cast<DWORD>(entry.json_payload.size()),
+                0);
+
+            if (!send_ok || !WinHttpReceiveResponse(h_request, nullptr)) {
+                const DWORD err = GetLastError();
+                WinHttpCloseHandle(h_request);
+                WinHttpCloseHandle(h_connect);
+                WinHttpCloseHandle(h_session);
+                Logger::Instance().Warn("OUTBOX", "Network send/receive failed for " + entry.client_job_uuid + " (err=" + std::to_string(err) + "); kept in local outbox");
+                TelemetryState::Instance().Write([](TelemetrySnapshot& s) {
+                    s.is_offline_mode = true;
+                    s.active_job_sync_status = "Tersimpan Lokal (Menunggu Koneksi)";
+                });
+                break;
+            }
+
+            DWORD status_code = 0;
+            DWORD status_size = sizeof(status_code);
+            WinHttpQueryHeaders(
+                h_request,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                WINHTTP_HEADER_NAME_BY_INDEX,
+                &status_code,
+                &status_size,
+                WINHTTP_NO_HEADER_INDEX);
+
+            std::string response_body;
+            DWORD bytes_avail = 0;
+            while (WinHttpQueryDataAvailable(h_request, &bytes_avail) && bytes_avail > 0) {
+                std::vector<char> chunk(bytes_avail);
+                DWORD bytes_read = 0;
+                if (WinHttpReadData(h_request, chunk.data(), bytes_avail, &bytes_read) && bytes_read > 0) {
+                    response_body.append(chunk.data(), bytes_read);
+                } else {
+                    break;
+                }
+            }
+
+            WinHttpCloseHandle(h_request);
             WinHttpCloseHandle(h_connect);
             WinHttpCloseHandle(h_session);
-            return;
+
+            const auto parsed = nlohmann::json::parse(response_body, nullptr, false);
+            const bool ok = (status_code == 200) && !parsed.is_discarded() &&
+                            parsed.is_object() && SafeJsonBool(parsed, "success", false);
+
+            if (ok) {
+                LocalJobVault::Instance().RemovePendingOutbox(entry.file_path);
+                any_synced = true;
+
+                const auto data = (parsed.contains("data") && parsed["data"].is_object())
+                                      ? parsed["data"]
+                                      : nlohmann::json::object();
+                const bool is_canceled = SafeJsonBool(data, "canceled", false);
+                const std::string job_id = SafeJsonString(data, "jobId", "");
+
+                if (is_canceled) {
+                    const int32_t pen = SafeJsonInt32(data, "penaltyPointsAdded", 5);
+                    Logger::Instance().Info(
+                        "OUTBOX",
+                        "Synced canceled job #" + job_id + " (uuid=" + entry.client_job_uuid +
+                            ", penalty=+" + std::to_string(pen) + " pts)");
+                    TelemetryState::Instance().Write([&](TelemetrySnapshot& s) {
+                        s.is_offline_mode = false;
+                        s.active_job_sync_status = "Job #" + job_id + " Canceled (+" + std::to_string(pen) + " Penalty Pts)";
+                    });
+                } else {
+                    const std::string game_mode = SafeJsonString(data, "gameMode", "sp");
+                    const int32_t dist_km = SafeJsonInt32(data, "distanceKm", 0);
+                    const int32_t rev_nc = SafeJsonInt32(data, "revenue", 0);
+
+                    int32_t base_nc = 0, mp_bonus_nc = 0, hardcore_nc = 0, nplus_nc = 0;
+                    if (data.contains("nc") && data["nc"].is_object()) {
+                        const auto& nc_obj = data["nc"];
+                        base_nc = SafeJsonInt32(nc_obj, "base", 0) + SafeJsonInt32(nc_obj, "special", 0);
+                        mp_bonus_nc = SafeJsonInt32(nc_obj, "truckersmp", 0) + SafeJsonInt32(nc_obj, "haulmp", 0);
+                        hardcore_nc = SafeJsonInt32(nc_obj, "hardcore", 0);
+                        nplus_nc = SafeJsonInt32(nc_obj, "nismaraplus", 0) + SafeJsonInt32(nc_obj, "booster", 0) +
+                                   SafeJsonInt32(nc_obj, "event", 0) + SafeJsonInt32(nc_obj, "userBoost", 0);
+                    }
+                    int32_t cost_nc = (data.contains("ncCost") && data["ncCost"].is_object())
+                                          ? SafeJsonInt32(data["ncCost"], "total", 0) : 0;
+                    int32_t tax_nc = (data.contains("tax") && data["tax"].is_object())
+                                         ? SafeJsonInt32(data["tax"], "amount", 0) : 0;
+                    int32_t total_xp = (data.contains("xp") && data["xp"].is_object())
+                                           ? SafeJsonInt32(data["xp"], "total", 0) : 0;
+                    int32_t pen_pts = (data.contains("penalty") && data["penalty"].is_object())
+                                          ? SafeJsonInt32(data["penalty"], "total", 0) : 0;
+
+                    const bool is_hc = SafeJsonBool(data, "hardcoreEligible", SafeJsonBool(data, "isHardcore", false));
+                    const double hc_pts = SafeJsonDouble(data, "hardcorePoints", 0.0);
+                    int32_t stars_dist = 0, stars_mass = 0, stars_dmg = 0, stars_fines = 0;
+                    float stars_fuel = 0.0f, stars_total = 0.0f;
+                    if (data.contains("deliveryRating") && data["deliveryRating"].is_object()) {
+                        const auto& r = data["deliveryRating"];
+                        stars_dist = SafeJsonInt32(r, "distanceStars", 0);
+                        stars_mass = SafeJsonInt32(r, "massStars", 0);
+                        stars_dmg = SafeJsonInt32(r, "damageStars", 0);
+                        stars_fuel = static_cast<float>(SafeJsonDouble(r, "fuelStars", 0.0));
+                        stars_fines = SafeJsonInt32(r, "finesStars", 0);
+                        stars_total = static_cast<float>(SafeJsonDouble(r, "totalStars", 0.0));
+                    }
+                    const std::string hc_reason = SafeJsonString(data, "hardcoreDisqualifyReason", "");
+                    const std::string rec_cat = SafeJsonString(data, "jobCategory", "truck");
+                    const float rec_sat = static_cast<float>(SafeJsonDouble(data, "passengerSatisfaction", 0.0));
+                    const int32_t rec_pax = SafeJsonInt32(data, "totalPassengers", 0);
+                    float rec_punctuality = 100.0f;
+                    if (data.contains("punctuality") && data["punctuality"].is_object()) {
+                        rec_punctuality = static_cast<float>(SafeJsonDouble(data["punctuality"], "punctualityRate", 100.0));
+                    }
+                    float rec_comfort = 100.0f;
+                    if (data.contains("comfort") && data["comfort"].is_object()) {
+                        rec_comfort = static_cast<float>(SafeJsonDouble(data["comfort"], "comfortScore", 100.0));
+                    }
+
+                    Logger::Instance().Info(
+                        "OUTBOX",
+                        "Synced completed job #" + job_id + " (uuid=" + entry.client_job_uuid +
+                            ", cat=" + rec_cat + ", dist=" + std::to_string(dist_km) + " km, rev=+" +
+                            std::to_string(rev_nc) + " NC, hc=" + (is_hc ? "YES" : "NO") +
+                            (hc_reason.empty() ? "" : ", reason=" + hc_reason) + ")");
+
+                    TelemetryState::Instance().Write([&](TelemetrySnapshot& s) {
+                        s.is_offline_mode = false;
+                        s.active_job_sync_status = "Completed Job #" + job_id + " (+" + std::to_string(rev_nc) + " NC)";
+                        s.has_last_job_receipt = true;
+                        s.last_receipt_job_id = job_id;
+                        s.last_receipt_game_mode = game_mode;
+                        s.last_receipt_distance_km = dist_km;
+                        s.last_receipt_revenue_nc = rev_nc;
+                        s.last_receipt_base_nc = base_nc;
+                        s.last_receipt_mp_bonus_nc = mp_bonus_nc;
+                        s.last_receipt_hardcore_nc = hardcore_nc;
+                        s.last_receipt_nplus_nc = nplus_nc;
+                        s.last_receipt_cost_nc = cost_nc;
+                        s.last_receipt_tax_nc = tax_nc;
+                        s.last_receipt_xp = total_xp;
+                        s.last_receipt_penalty_pts = pen_pts;
+                        s.last_receipt_is_hardcore = is_hc;
+                        s.last_receipt_hardcore_points = hc_pts;
+                        s.last_receipt_stars_distance = stars_dist;
+                        s.last_receipt_stars_mass = stars_mass;
+                        s.last_receipt_stars_damage = stars_dmg;
+                        s.last_receipt_stars_fuel = stars_fuel;
+                        s.last_receipt_stars_fines = stars_fines;
+                        s.last_receipt_stars_total = stars_total;
+                        s.last_receipt_disqualify_reason = hc_reason;
+                        s.last_receipt_job_category = rec_cat;
+                        s.last_receipt_passenger_satisfaction = rec_sat;
+                        s.last_receipt_punctuality_rate = rec_punctuality;
+                        s.last_receipt_comfort_score = rec_comfort;
+                        s.last_receipt_total_passengers = rec_pax;
+                    });
+                }
+            } else if (status_code == 403 || status_code == 400) {
+                const std::string err_code = (!parsed.is_discarded() && parsed.is_object())
+                                                 ? SafeJsonString(parsed, "errorCode", "")
+                                                 : "";
+                const std::string err_msg = (!parsed.is_discarded() && parsed.is_object())
+                                                ? SafeJsonString(parsed, "error", "Server rejected outbox")
+                                                : "Invalid JSON response";
+                if (err_code == "INVALID_JOB_PROOF" || status_code == 400) {
+                    LocalJobVault::Instance().QuarantinePendingOutbox(entry.file_path);
+                    Logger::Instance().Warn(
+                        "OUTBOX",
+                        "Quarantined rejected outbox job " + entry.client_job_uuid +
+                            " (HTTP " + std::to_string(status_code) + ", code=" + err_code + ", msg=" + err_msg + ")");
+                } else {
+                    Logger::Instance().Warn(
+                        "OUTBOX",
+                        "Deferred outbox job " + entry.client_job_uuid +
+                            " (HTTP " + std::to_string(status_code) + ", code=" + err_code + ", msg=" + err_msg + ")");
+                    break;
+                }
+            } else {
+                Logger::Instance().Warn(
+                    "OUTBOX",
+                    "Server error syncing " + entry.client_job_uuid +
+                        " (HTTP " + std::to_string(status_code) + "); will retry later");
+                TelemetryState::Instance().Write([](TelemetrySnapshot& s) {
+                    s.is_offline_mode = true;
+                });
+                break;
+            }
         }
 
-        const std::wstring headers = security::BuildSignedHeadersW(
-            "POST",
-            "/api/tracker/jobs/checkpoint",
-            json_body,
-            cfg.driver_token,
-            NISMARA_VERSION,
-            {},
-            ResolveActiveGameLabel(snap.game_id));
+        const int32_t remaining = LocalJobVault::Instance().CountPendingOutbox();
+        TelemetryState::Instance().Write([remaining](TelemetrySnapshot& s) {
+            s.pending_offline_jobs_count = remaining;
+            if (remaining == 0) {
+                s.is_offline_mode = false;
+            }
+        });
 
-        WinHttpSendRequest(
-            h_request,
-            headers.c_str(),
-            static_cast<DWORD>(headers.size()),
-            const_cast<char*>(json_body.data()),
-            static_cast<DWORD>(json_body.size()),
-            static_cast<DWORD>(json_body.size()),
-            0);
-
-        WinHttpReceiveResponse(h_request, nullptr);
-
-        WinHttpCloseHandle(h_request);
-        WinHttpCloseHandle(h_connect);
-        WinHttpCloseHandle(h_session);
+        if (any_synced) {
+            SyncAccountAsync();
+        }
     } catch (...) {}
 }
 
@@ -1058,6 +1265,7 @@ void ApiClient::ExecuteJobPostWorker(
     url_comp.dwUrlPathLength = static_cast<DWORD>(std::size(url_path));
 
     if (!WinHttpCrackUrl(wide_url.c_str(), static_cast<DWORD>(wide_url.size()), 0, &url_comp)) {
+        Logger::Instance().Error("API", "Invalid API URL for POST " + endpoint);
         TelemetryState::Instance().Write([](TelemetrySnapshot& s) {
             s.active_job_sync_status = "Invalid API URL";
         });
@@ -1072,6 +1280,7 @@ void ApiClient::ExecuteJobPostWorker(
         0);
 
     if (!h_session) {
+        Logger::Instance().Error("API", "WinHttpOpen failed for POST " + endpoint + " (err=" + std::to_string(GetLastError()) + ")");
         return;
     }
 
@@ -1079,9 +1288,12 @@ void ApiClient::ExecuteJobPostWorker(
 
     HINTERNET h_connect = WinHttpConnect(h_session, host_name, url_comp.nPort, 0);
     if (!h_connect) {
+        const DWORD err = GetLastError();
         WinHttpCloseHandle(h_session);
+        Logger::Instance().Warn("API", "WinHttpConnect failed for POST " + endpoint + " (err=" + std::to_string(err) + ")");
         TelemetryState::Instance().Write([](TelemetrySnapshot& s) {
-            s.active_job_sync_status = "Server Unreachable";
+            s.is_offline_mode = true;
+            s.active_job_sync_status = "Tersimpan Lokal (Offline)";
         });
         return;
     }
@@ -1097,8 +1309,10 @@ void ApiClient::ExecuteJobPostWorker(
         request_flags);
 
     if (!h_request) {
+        const DWORD err = GetLastError();
         WinHttpCloseHandle(h_connect);
         WinHttpCloseHandle(h_session);
+        Logger::Instance().Error("API", "WinHttpOpenRequest failed for POST " + endpoint + " (err=" + std::to_string(err) + ")");
         return;
     }
 
@@ -1121,11 +1335,14 @@ void ApiClient::ExecuteJobPostWorker(
         0);
 
     if (!send_ok || !WinHttpReceiveResponse(h_request, nullptr)) {
+        const DWORD err = GetLastError();
         WinHttpCloseHandle(h_request);
         WinHttpCloseHandle(h_connect);
         WinHttpCloseHandle(h_session);
+        Logger::Instance().Warn("API", "POST " + endpoint + " network error (err=" + std::to_string(err) + "); falling back to local mode");
         TelemetryState::Instance().Write([](TelemetrySnapshot& s) {
-            s.active_job_sync_status = "Network error sending job data";
+            s.is_offline_mode = true;
+            s.active_job_sync_status = "Tersimpan Lokal (Offline)";
         });
         return;
     }
@@ -1159,8 +1376,11 @@ void ApiClient::ExecuteJobPostWorker(
     const auto parsed = nlohmann::json::parse(response_body, nullptr, false);
     if (parsed.is_discarded() || !parsed.is_object() || !parsed.value("success", false)) {
         const std::string err_msg = (!parsed.is_discarded() && parsed.is_object())
-                                        ? parsed.value("error", "Server rejected job event")
+                                        ? SafeJsonString(parsed, "error", "Server rejected job event")
                                         : "Invalid server response";
+        Logger::Instance().Warn(
+            "API",
+            "POST " + endpoint + " rejected (HTTP " + std::to_string(status_code) + "): " + err_msg);
         TelemetryState::Instance().Write([&err_msg](TelemetrySnapshot& s) {
             s.active_job_sync_status = "Error: " + err_msg;
         });
@@ -1170,14 +1390,23 @@ void ApiClient::ExecuteJobPostWorker(
     const auto data = parsed.contains("data") && parsed["data"].is_object() ? parsed["data"] : nlohmann::json::object();
 
     if (event_kind == "start") {
-        const std::string job_id = data.value("jobId", "");
-        const double locked_price = data.value("lockedCargoPrice", 1.5);
-        const bool is_special = data.value("isSpecialContract", false);
-        const bool resumed = data.value("resumed", false);
-        const bool hc_start_ok = data.value("isHardcoreEligibleAtStart", true);
-        const std::string hc_reason = data.value("hardcoreDisqualifyReason", "");
+        const std::string job_id = SafeJsonString(data, "jobId", "");
+        const double locked_price = SafeJsonDouble(data, "lockedCargoPrice", 1.5);
+        const bool is_special = SafeJsonBool(data, "isSpecialContract", false);
+        const bool resumed = SafeJsonBool(data, "resumed", false);
+        const bool hc_start_ok = SafeJsonBool(data, "isHardcoreEligibleAtStart", true);
+        const std::string hc_reason = SafeJsonString(data, "hardcoreDisqualifyReason", "");
+
+        Logger::Instance().Info(
+            "API",
+            std::string("Job ") + (resumed ? "resumed" : "started") + " #" + job_id +
+                " (hcStart=" + (hc_start_ok ? "OK" : "NO") +
+                (hc_reason.empty() ? "" : ", reason=" + hc_reason) + ")");
+
+        LocalJobVault::Instance().UpdateServerJobId(job_id, cfg.driver_token);
 
         TelemetryState::Instance().Write([&](TelemetrySnapshot& s) {
+            s.is_offline_mode = false;
             s.active_job_db_id = job_id;
             s.active_job_locked_price = locked_price;
             s.active_job_is_special = is_special;
@@ -1297,15 +1526,16 @@ void ApiClient::ExecuteJobPostWorker(
 
         const bool is_hc = data.value("hardcoreEligible", false);
         const double hc_pts = data.value("hardcorePoints", 0.0);
-        int32_t stars_dist = 0, stars_mass = 0, stars_dmg = 0, stars_fuel = 0, stars_fines = 0, stars_total = 0;
+        int32_t stars_dist = 0, stars_mass = 0, stars_dmg = 0, stars_fines = 0;
+        float stars_fuel = 0.0f, stars_total = 0.0f;
         if (data.contains("deliveryRating") && data["deliveryRating"].is_object()) {
             const auto& r = data["deliveryRating"];
-            stars_dist = r.value("distanceStars", 0);
-            stars_mass = r.value("massStars", 0);
-            stars_dmg = r.value("damageStars", 0);
-            stars_fuel = r.value("fuelStars", 0);
-            stars_fines = r.value("finesStars", 0);
-            stars_total = r.value("totalStars", 0);
+            stars_dist = SafeJsonInt32(r, "distanceStars", 0);
+            stars_mass = SafeJsonInt32(r, "massStars", 0);
+            stars_dmg = SafeJsonInt32(r, "damageStars", 0);
+            stars_fuel = static_cast<float>(SafeJsonDouble(r, "fuelStars", 0.0));
+            stars_fines = SafeJsonInt32(r, "finesStars", 0);
+            stars_total = static_cast<float>(SafeJsonDouble(r, "totalStars", 0.0));
         }
         const std::string hc_reason = data.value("hardcoreDisqualifyReason", "");
         const std::string rec_cat = SafeJsonString(data, "jobCategory", "truck");
@@ -1319,6 +1549,11 @@ void ApiClient::ExecuteJobPostWorker(
         if (data.contains("comfort") && data["comfort"].is_object()) {
             rec_comfort = static_cast<float>(SafeJsonDouble(data["comfort"], "comfortScore", 100.0));
         }
+
+        Logger::Instance().Info(
+            "API",
+            "Job completed #" + job_id + " (cat=" + rec_cat + ", dist=" + std::to_string(dist_km) +
+                " km, rev=+" + std::to_string(rev_nc) + " NC, hc=" + (is_hc ? "YES" : "NO") + ")");
 
         TelemetryState::Instance().Write([&](TelemetrySnapshot& s) {
             s.active_job_db_id.clear();
@@ -1357,6 +1592,9 @@ void ApiClient::ExecuteJobPostWorker(
     } else if (event_kind == "cancel") {
         const std::string job_id = data.value("jobId", "");
         const int32_t pen = data.value("penaltyPointsAdded", 5);
+        Logger::Instance().Info(
+            "API",
+            "Job canceled #" + job_id + " (penalty=+" + std::to_string(pen) + " pts)");
         TelemetryState::Instance().Write([&](TelemetrySnapshot& s) {
             s.active_job_db_id.clear();
             s.active_job_sync_status = "Job #" + job_id + " Canceled (+" + std::to_string(pen) + " Penalty Pts)";
@@ -1506,9 +1744,24 @@ void ApiClient::ExecuteLiveTelemetryWorker(std::string endpoint, std::string jso
         // Very fast timeouts for live GPS ping
         WinHttpSetTimeouts(h_session, 2000, 2000, 3000, 3000);
 
+        static auto last_live_err_log = std::chrono::steady_clock::time_point{};
+        static bool live_was_failing = false;
+        auto log_live_error_throttled = [&](const std::string& reason) {
+            const auto now = std::chrono::steady_clock::now();
+            const bool elapsed = (last_live_err_log.time_since_epoch().count() == 0) ||
+                                 (std::chrono::duration<float>(now - last_live_err_log).count() >= 60.0f);
+            live_was_failing = true;
+            if (elapsed) {
+                last_live_err_log = now;
+                Logger::Instance().Warn("TELEMETRY", "Live heartbeat failed (" + endpoint + "): " + reason);
+            }
+        };
+
         HINTERNET h_connect = WinHttpConnect(h_session, host_name, url_comp.nPort, 0);
         if (!h_connect) {
+            const DWORD err = GetLastError();
             WinHttpCloseHandle(h_session);
+            log_live_error_throttled("WinHttpConnect err=" + std::to_string(err));
             return;
         }
 
@@ -1523,8 +1776,10 @@ void ApiClient::ExecuteLiveTelemetryWorker(std::string endpoint, std::string jso
             request_flags);
 
         if (!h_request) {
+            const DWORD err = GetLastError();
             WinHttpCloseHandle(h_connect);
             WinHttpCloseHandle(h_session);
+            log_live_error_throttled("WinHttpOpenRequest err=" + std::to_string(err));
             return;
         }
 
@@ -1537,7 +1792,7 @@ void ApiClient::ExecuteLiveTelemetryWorker(std::string endpoint, std::string jso
             {},
             ResolveActiveGameLabel());
 
-        WinHttpSendRequest(
+        BOOL send_ok = WinHttpSendRequest(
             h_request,
             headers.c_str(),
             static_cast<DWORD>(headers.size()),
@@ -1546,7 +1801,26 @@ void ApiClient::ExecuteLiveTelemetryWorker(std::string endpoint, std::string jso
             static_cast<DWORD>(json_body.size()),
             0);
 
-        WinHttpReceiveResponse(h_request, nullptr);
+        if (!send_ok || !WinHttpReceiveResponse(h_request, nullptr)) {
+            const DWORD err = GetLastError();
+            log_live_error_throttled("send/receive err=" + std::to_string(err));
+        } else {
+            DWORD status_code = 0;
+            DWORD status_size = sizeof(status_code);
+            WinHttpQueryHeaders(
+                h_request,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                WINHTTP_HEADER_NAME_BY_INDEX,
+                &status_code,
+                &status_size,
+                WINHTTP_NO_HEADER_INDEX);
+            if (status_code >= 400) {
+                log_live_error_throttled("HTTP " + std::to_string(status_code));
+            } else if (live_was_failing) {
+                live_was_failing = false;
+                Logger::Instance().Info("TELEMETRY", "Live heartbeat recovered (HTTP " + std::to_string(status_code) + ")");
+            }
+        }
 
         WinHttpCloseHandle(h_request);
         WinHttpCloseHandle(h_connect);
@@ -2094,139 +2368,195 @@ void ApiClient::ExecuteWallpaperDownloadWorker(
     try {
         const std::wstring wide_url = Utf8ToWide(url);
 
-    URL_COMPONENTS url_comp = {};
-    url_comp.dwStructSize = sizeof(url_comp);
+        URL_COMPONENTS url_comp = {};
+        url_comp.dwStructSize = sizeof(url_comp);
 
-    wchar_t host_name[256] = {0};
-    wchar_t url_path[1024] = {0};
-    url_comp.lpszHostName = host_name;
-    url_comp.dwHostNameLength = static_cast<DWORD>(std::size(host_name));
-    url_comp.lpszUrlPath = url_path;
-    url_comp.dwUrlPathLength = static_cast<DWORD>(std::size(url_path));
+        wchar_t host_name[256] = {0};
+        wchar_t url_path[2048] = {0};
+        url_comp.lpszHostName = host_name;
+        url_comp.dwHostNameLength = static_cast<DWORD>(std::size(host_name));
+        url_comp.lpszUrlPath = url_path;
+        url_comp.dwUrlPathLength = static_cast<DWORD>(std::size(url_path));
 
-    if (!WinHttpCrackUrl(wide_url.c_str(), static_cast<DWORD>(wide_url.size()), 0, &url_comp)) {
-        SetWallpaperStatus("Invalid wallpaper URL.");
-        return;
-    }
+        if (!WinHttpCrackUrl(wide_url.c_str(), static_cast<DWORD>(wide_url.size()), 0, &url_comp)) {
+            SetWallpaperStatus("Tautan gambar tidak valid.");
+            return;
+        }
 
-    HINTERNET h_session = WinHttpOpen(
-        L"NismaraTracker/1.0 (Windows x64; Wallpaper Fetcher)",
-        WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-        WINHTTP_NO_PROXY_NAME,
-        WINHTTP_NO_PROXY_BYPASS,
-        0);
+        if (url_comp.nScheme != INTERNET_SCHEME_HTTPS) {
+            SetWallpaperStatus("Gunakan tautan gambar yang diawali https://");
+            return;
+        }
 
-    if (!h_session) {
-        SetWallpaperStatus("WinHTTP session failed.");
-        return;
-    }
+        std::wstring host_lower(host_name);
+        std::transform(host_lower.begin(), host_lower.end(), host_lower.begin(), ::towlower);
+        if (host_lower.empty() ||
+            host_lower == L"localhost" ||
+            host_lower == L"::1" ||
+            host_lower == L"[::1]" ||
+            host_lower.rfind(L"127.", 0) == 0 ||
+            host_lower.rfind(L"10.", 0) == 0 ||
+            host_lower.rfind(L"192.168.", 0) == 0 ||
+            host_lower.rfind(L"169.254.", 0) == 0) {
+            SetWallpaperStatus("Alamat gambar lokal tidak diizinkan.");
+            return;
+        }
 
-    WinHttpSetTimeouts(h_session, 5000, 5000, 12000, 12000);
+        HINTERNET h_session = WinHttpOpen(
+            L"NismaraTracker/1.0 (Windows x64; Wallpaper Fetcher)",
+            WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+            WINHTTP_NO_PROXY_NAME,
+            WINHTTP_NO_PROXY_BYPASS,
+            0);
 
-    HINTERNET h_connect = WinHttpConnect(h_session, host_name, url_comp.nPort, 0);
-    if (!h_connect) {
-        WinHttpCloseHandle(h_session);
-        SetWallpaperStatus("Could not connect to image host.");
-        return;
-    }
+        if (!h_session) {
+            SetWallpaperStatus("Gagal menyiapkan koneksi unduhan.");
+            return;
+        }
 
-    const DWORD request_flags = (url_comp.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
-    HINTERNET h_request = WinHttpOpenRequest(
-        h_connect,
-        L"GET",
-        url_path,
-        nullptr,
-        WINHTTP_NO_REFERER,
-        WINHTTP_DEFAULT_ACCEPT_TYPES,
-        request_flags);
+        WinHttpSetTimeouts(h_session, 6000, 6000, 15000, 15000);
 
-    if (!h_request) {
-        WinHttpCloseHandle(h_connect);
-        WinHttpCloseHandle(h_session);
-        SetWallpaperStatus("Failed to create image GET request.");
-        return;
-    }
+        HINTERNET h_connect = WinHttpConnect(h_session, host_name, url_comp.nPort, 0);
+        if (!h_connect) {
+            WinHttpCloseHandle(h_session);
+            SetWallpaperStatus("Tidak dapat terhubung ke alamat gambar.");
+            return;
+        }
 
-    if (!WinHttpSendRequest(h_request, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
-        !WinHttpReceiveResponse(h_request, nullptr)) {
-        WinHttpCloseHandle(h_request);
-        WinHttpCloseHandle(h_connect);
-        WinHttpCloseHandle(h_session);
-        SetWallpaperStatus("Failed to download image from URL.");
-        return;
-    }
+        HINTERNET h_request = WinHttpOpenRequest(
+            h_connect,
+            L"GET",
+            url_path,
+            nullptr,
+            WINHTTP_NO_REFERER,
+            WINHTTP_DEFAULT_ACCEPT_TYPES,
+            WINHTTP_FLAG_SECURE);
 
-    DWORD status_code = 0;
-    DWORD status_size = sizeof(status_code);
-    WinHttpQueryHeaders(
-        h_request,
-        WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-        WINHTTP_HEADER_NAME_BY_INDEX,
-        &status_code,
-        &status_size,
-        WINHTTP_NO_HEADER_INDEX);
+        if (!h_request) {
+            WinHttpCloseHandle(h_connect);
+            WinHttpCloseHandle(h_session);
+            SetWallpaperStatus("Gagal memulai unduhan gambar.");
+            return;
+        }
 
-    if (status_code != 200) {
-        WinHttpCloseHandle(h_request);
-        WinHttpCloseHandle(h_connect);
-        WinHttpCloseHandle(h_session);
-        SetWallpaperStatus("Server returned HTTP " + std::to_string(status_code) + " for image.");
-        return;
-    }
+        if (!WinHttpSendRequest(h_request, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+            !WinHttpReceiveResponse(h_request, nullptr)) {
+            const DWORD err = GetLastError();
+            WinHttpCloseHandle(h_request);
+            WinHttpCloseHandle(h_connect);
+            WinHttpCloseHandle(h_session);
+            Logger::Instance().Warn("WALLPAPER", "Failed to download wallpaper URL (err=" + std::to_string(err) + ")");
+            SetWallpaperStatus("Gagal mengunduh gambar. Periksa koneksi atau tautan.");
+            return;
+        }
 
-    std::vector<uint8_t> image_bytes;
-    DWORD bytes_avail = 0;
-    while (WinHttpQueryDataAvailable(h_request, &bytes_avail) && bytes_avail > 0) {
-        std::vector<uint8_t> chunk(bytes_avail);
-        DWORD bytes_read = 0;
-        if (WinHttpReadData(h_request, chunk.data(), bytes_avail, &bytes_read) && bytes_read > 0) {
-            image_bytes.insert(image_bytes.end(), chunk.begin(), chunk.begin() + bytes_read);
-            if (image_bytes.size() > 25 * 1024 * 1024) { // 25 MB safety cap
+        DWORD status_code = 0;
+        DWORD status_size = sizeof(status_code);
+        WinHttpQueryHeaders(
+            h_request,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            WINHTTP_HEADER_NAME_BY_INDEX,
+            &status_code,
+            &status_size,
+            WINHTTP_NO_HEADER_INDEX);
+
+        if (status_code != 200) {
+            WinHttpCloseHandle(h_request);
+            WinHttpCloseHandle(h_connect);
+            WinHttpCloseHandle(h_session);
+            Logger::Instance().Warn("WALLPAPER", "Image URL returned HTTP " + std::to_string(status_code));
+            SetWallpaperStatus("Gambar tidak ditemukan atau tautan sudah tidak aktif.");
+            return;
+        }
+
+        constexpr size_t kMaxImageBytes = 10 * 1024 * 1024; // 10 MB limit
+        std::vector<uint8_t> image_bytes;
+        bool exceeded_limit = false;
+        DWORD bytes_avail = 0;
+        while (WinHttpQueryDataAvailable(h_request, &bytes_avail) && bytes_avail > 0) {
+            if (image_bytes.size() + bytes_avail > kMaxImageBytes) {
+                exceeded_limit = true;
                 break;
             }
-        } else {
-            break;
+            std::vector<uint8_t> chunk(bytes_avail);
+            DWORD bytes_read = 0;
+            if (WinHttpReadData(h_request, chunk.data(), bytes_avail, &bytes_read) && bytes_read > 0) {
+                image_bytes.insert(image_bytes.end(), chunk.begin(), chunk.begin() + bytes_read);
+            } else {
+                break;
+            }
         }
-    }
 
-    WinHttpCloseHandle(h_request);
-    WinHttpCloseHandle(h_connect);
-    WinHttpCloseHandle(h_session);
+        WinHttpCloseHandle(h_request);
+        WinHttpCloseHandle(h_connect);
+        WinHttpCloseHandle(h_session);
 
-    if (image_bytes.size() < 64) {
-        SetWallpaperStatus("Downloaded image is empty or invalid.");
-        return;
-    }
+        if (exceeded_limit) {
+            SetWallpaperStatus("Ukuran gambar terlalu besar (maksimal 10 MB).");
+            return;
+        }
 
-    const std::string ext = GuessExtensionFromUrl(url);
-    const std::string filename = "nismara_web_wallpaper" + ext;
-    const auto dir = ConfigManager::Instance().GetWallpapersDirectory();
-    std::error_code ec;
-    std::filesystem::create_directories(dir, ec);
-    const auto out_path = dir / filename;
+        if (image_bytes.size() < 16) {
+            SetWallpaperStatus("File dari tautan bukan gambar yang valid.");
+            return;
+        }
 
-    std::ofstream out_file(out_path, std::ios::out | std::ios::binary | std::ios::trunc);
-    if (!out_file.is_open()) {
-        SetWallpaperStatus("Failed to save wallpaper into plugins/wallpapers/.");
-        return;
-    }
+        // Verify authentic image magic bytes (PNG, JPEG, WebP)
+        std::string detected_ext;
+        if (image_bytes.size() >= 8 &&
+            image_bytes[0] == 0x89 && image_bytes[1] == 0x50 &&
+            image_bytes[2] == 0x4E && image_bytes[3] == 0x47 &&
+            image_bytes[4] == 0x0D && image_bytes[5] == 0x0A &&
+            image_bytes[6] == 0x1A && image_bytes[7] == 0x0A) {
+            detected_ext = ".png";
+        } else if (image_bytes.size() >= 3 &&
+                   image_bytes[0] == 0xFF && image_bytes[1] == 0xD8 && image_bytes[2] == 0xFF) {
+            detected_ext = ".jpg";
+        } else if (image_bytes.size() >= 12 &&
+                   image_bytes[0] == 'R' && image_bytes[1] == 'I' &&
+                   image_bytes[2] == 'F' && image_bytes[3] == 'F' &&
+                   image_bytes[8] == 'W' && image_bytes[9] == 'E' &&
+                   image_bytes[10] == 'B' && image_bytes[11] == 'P') {
+            detected_ext = ".webp";
+        } else {
+            SetWallpaperStatus("Format gambar harus PNG, JPG, atau WebP.");
+            return;
+        }
 
-    out_file.write(reinterpret_cast<const char*>(image_bytes.data()), static_cast<std::streamsize>(image_bytes.size()));
-    out_file.flush();
-    out_file.close();
+        const auto epoch_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  std::chrono::system_clock::now().time_since_epoch())
+                                  .count();
+        const std::string filename = "wp_" + std::to_string(epoch_ms) + detected_ext;
+        const auto dir = ConfigManager::Instance().GetWallpapersDirectory();
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        const auto out_path = dir / filename;
 
-    if (apply_lockscreen) {
-        ConfigManager::Instance().SetLockscreenWallpaper(filename);
-    }
-    if (apply_homescreen) {
-        ConfigManager::Instance().SetHomescreenWallpaper(filename);
-    }
-    ConfigManager::Instance().Save();
-    nismara::ui::TextureManager::Instance().RequestReload();
+        std::ofstream out_file(out_path, std::ios::out | std::ios::binary | std::ios::trunc);
+        if (!out_file.is_open()) {
+            SetWallpaperStatus("Gagal menyimpan gambar ke penyimpanan lokal.");
+            return;
+        }
 
-    SetWallpaperStatus("Wallpaper downloaded & applied (" + filename + ")!");
+        out_file.write(reinterpret_cast<const char*>(image_bytes.data()), static_cast<std::streamsize>(image_bytes.size()));
+        out_file.flush();
+        out_file.close();
+
+        if (apply_lockscreen) {
+            ConfigManager::Instance().SetLockscreenWallpaper(filename);
+        }
+        if (apply_homescreen) {
+            ConfigManager::Instance().SetHomescreenWallpaper(filename);
+        }
+        ConfigManager::Instance().Save();
+        nismara::ui::TextureManager::Instance().RequestReload();
+
+        Logger::Instance().Info(
+            "WALLPAPER",
+            "Saved wallpaper " + filename + " (" + std::to_string(image_bytes.size()) + " bytes)");
+        SetWallpaperStatus("Wallpaper berhasil diunduh dan dipasang!");
     } catch (...) {
-        SetWallpaperStatus("Failed to download wallpaper.");
+        SetWallpaperStatus("Gagal mengunduh gambar. Coba lagi.");
     }
 }
 

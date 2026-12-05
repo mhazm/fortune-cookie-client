@@ -459,4 +459,246 @@ std::wstring BuildSignedHeadersW(
     return headers;
 }
 
+namespace {
+
+constexpr const char* kJobVaultPrefix = "NSMJOB1:";
+constexpr const char* kJobVaultDomain = "nismara:job-vault:v1|";
+constexpr const char* kJobVaultMacPrefix = "NSMJOB1|";
+
+bool DeriveJobVaultKey(const std::string& driver_token, std::array<uint8_t, 32>& out_key) {
+    std::array<uint8_t, 32> base_key{};
+    UnmaskHmacKey(base_key);
+    const std::string domain_msg = std::string(kJobVaultDomain) + driver_token;
+    const bool ok = ComputeHmacSha256Raw(
+        base_key.data(),
+        base_key.size(),
+        reinterpret_cast<const uint8_t*>(domain_msg.data()),
+        domain_msg.size(),
+        out_key);
+    SecureZeroMemory(base_key.data(), base_key.size());
+    return ok;
+}
+
+void ApplySha256CtrXor(
+    const std::array<uint8_t, 32>& vault_key,
+    const uint8_t nonce[16],
+    const uint8_t* input,
+    size_t len,
+    uint8_t* output) {
+    std::array<uint8_t, 52> ctr_buf{};
+    std::memcpy(ctr_buf.data(), vault_key.data(), 32);
+    std::memcpy(ctr_buf.data() + 32, nonce, 16);
+
+    uint32_t counter = 0;
+    size_t offset = 0;
+    while (offset < len) {
+        ctr_buf[48] = static_cast<uint8_t>((counter >> 24) & 0xFF);
+        ctr_buf[49] = static_cast<uint8_t>((counter >> 16) & 0xFF);
+        ctr_buf[50] = static_cast<uint8_t>((counter >> 8) & 0xFF);
+        ctr_buf[51] = static_cast<uint8_t>(counter & 0xFF);
+
+        std::array<uint8_t, 32> keystream{};
+        ComputeSha256Raw(ctr_buf.data(), ctr_buf.size(), keystream);
+
+        const size_t chunk = std::min<size_t>(32, len - offset);
+        for (size_t i = 0; i < chunk; ++i) {
+            output[offset + i] = static_cast<uint8_t>(input[offset + i] ^ keystream[i]);
+        }
+        offset += chunk;
+        ++counter;
+    }
+    SecureZeroMemory(ctr_buf.data(), ctr_buf.size());
+}
+
+} // namespace
+
+std::string ComputeSha256Hex(const std::string& input) {
+    std::array<uint8_t, 32> digest{};
+    ComputeSha256Raw(
+        reinterpret_cast<const uint8_t*>(input.data()),
+        input.size(),
+        digest);
+    return BytesToHexLower(digest.data(), digest.size());
+}
+
+std::string ComputeClientHmacHex(const std::string& message) {
+    std::array<uint8_t, 32> key{};
+    UnmaskHmacKey(key);
+    std::array<uint8_t, 32> mac{};
+    ComputeHmacSha256Raw(
+        key.data(),
+        key.size(),
+        reinterpret_cast<const uint8_t*>(message.data()),
+        message.size(),
+        mac);
+    SecureZeroMemory(key.data(), key.size());
+    return BytesToHexLower(mac.data(), mac.size());
+}
+
+std::string GenerateUuidV4() {
+    std::array<uint8_t, 16> bytes{};
+    if (!BCRYPT_SUCCESS(BCryptGenRandom(
+            nullptr, bytes.data(), static_cast<ULONG>(bytes.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG))) {
+        LARGE_INTEGER qpc{};
+        QueryPerformanceCounter(&qpc);
+        const uint64_t t = GetTickCount64() ^ static_cast<uint64_t>(qpc.QuadPart);
+        for (size_t i = 0; i < bytes.size(); ++i) {
+            bytes[i] = static_cast<uint8_t>((t >> ((i % 8) * 8)) ^ (i * 97 + 13));
+        }
+    }
+    bytes[6] = static_cast<uint8_t>((bytes[6] & 0x0F) | 0x40); // Version 4
+    bytes[8] = static_cast<uint8_t>((bytes[8] & 0x3F) | 0x80); // Variant RFC 4122
+
+    char buf[40] = {0};
+    std::snprintf(
+        buf,
+        sizeof(buf),
+        "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+        bytes[0], bytes[1], bytes[2], bytes[3],
+        bytes[4], bytes[5],
+        bytes[6], bytes[7],
+        bytes[8], bytes[9],
+        bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]);
+    return std::string(buf);
+}
+
+bool SealJobVaultBlob(
+    const std::string& plaintext_utf8,
+    const std::string& driver_token,
+    std::string& out_sealed) {
+    out_sealed.clear();
+    if (driver_token.empty()) {
+        return false;
+    }
+
+    std::array<uint8_t, 32> vault_key{};
+    if (!DeriveJobVaultKey(driver_token, vault_key)) {
+        return false;
+    }
+
+    std::array<uint8_t, 16> nonce{};
+    if (!BCRYPT_SUCCESS(BCryptGenRandom(
+            nullptr, nonce.data(), static_cast<ULONG>(nonce.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG))) {
+        LARGE_INTEGER qpc{};
+        QueryPerformanceCounter(&qpc);
+        const uint64_t t = GetTickCount64() ^ static_cast<uint64_t>(qpc.QuadPart);
+        for (size_t i = 0; i < nonce.size(); ++i) {
+            nonce[i] = static_cast<uint8_t>((t >> ((i % 8) * 8)) ^ (i * 53 + 17));
+        }
+    }
+
+    std::vector<uint8_t> ciphertext(plaintext_utf8.size(), 0);
+    if (!plaintext_utf8.empty()) {
+        ApplySha256CtrXor(
+            vault_key,
+            nonce.data(),
+            reinterpret_cast<const uint8_t*>(plaintext_utf8.data()),
+            plaintext_utf8.size(),
+            ciphertext.data());
+    }
+
+    // Encrypt-then-MAC: HMAC(vault_key, "NSMJOB1|" || nonce || ciphertext)
+    const size_t mac_prefix_len = std::strlen(kJobVaultMacPrefix);
+    std::vector<uint8_t> mac_input;
+    mac_input.reserve(mac_prefix_len + nonce.size() + ciphertext.size());
+    mac_input.insert(mac_input.end(), kJobVaultMacPrefix, kJobVaultMacPrefix + mac_prefix_len);
+    mac_input.insert(mac_input.end(), nonce.begin(), nonce.end());
+    mac_input.insert(mac_input.end(), ciphertext.begin(), ciphertext.end());
+
+    std::array<uint8_t, 32> mac{};
+    const bool mac_ok = ComputeHmacSha256Raw(
+        vault_key.data(),
+        vault_key.size(),
+        mac_input.data(),
+        mac_input.size(),
+        mac);
+    SecureZeroMemory(vault_key.data(), vault_key.size());
+    if (!mac_ok) {
+        return false;
+    }
+
+    std::vector<uint8_t> blob;
+    blob.reserve(nonce.size() + ciphertext.size() + mac.size());
+    blob.insert(blob.end(), nonce.begin(), nonce.end());
+    blob.insert(blob.end(), ciphertext.begin(), ciphertext.end());
+    blob.insert(blob.end(), mac.begin(), mac.end());
+
+    const std::string b64 = Base64Encode(blob.data(), static_cast<DWORD>(blob.size()));
+    if (b64.empty()) {
+        return false;
+    }
+
+    out_sealed = std::string(kJobVaultPrefix) + b64;
+    return true;
+}
+
+bool UnsealJobVaultBlob(
+    const std::string& sealed,
+    const std::string& driver_token,
+    std::string& out_plaintext_utf8) {
+    out_plaintext_utf8.clear();
+    if (driver_token.empty()) {
+        return false;
+    }
+    const size_t prefix_len = std::strlen(kJobVaultPrefix);
+    if (sealed.size() <= prefix_len || sealed.compare(0, prefix_len, kJobVaultPrefix) != 0) {
+        return false;
+    }
+
+    std::vector<uint8_t> blob;
+    if (!Base64Decode(sealed.substr(prefix_len), blob) || blob.size() < 48) {
+        return false;
+    }
+
+    const uint8_t* nonce = blob.data();
+    const size_t ct_len = blob.size() - 48;
+    const uint8_t* ciphertext = blob.data() + 16;
+    const uint8_t* provided_mac = blob.data() + 16 + ct_len;
+
+    std::array<uint8_t, 32> vault_key{};
+    if (!DeriveJobVaultKey(driver_token, vault_key)) {
+        return false;
+    }
+
+    const size_t mac_prefix_len = std::strlen(kJobVaultMacPrefix);
+    std::vector<uint8_t> mac_input;
+    mac_input.reserve(mac_prefix_len + 16 + ct_len);
+    mac_input.insert(mac_input.end(), kJobVaultMacPrefix, kJobVaultMacPrefix + mac_prefix_len);
+    mac_input.insert(mac_input.end(), nonce, nonce + 16);
+    mac_input.insert(mac_input.end(), ciphertext, ciphertext + ct_len);
+
+    std::array<uint8_t, 32> expected_mac{};
+    const bool mac_ok = ComputeHmacSha256Raw(
+        vault_key.data(),
+        vault_key.size(),
+        mac_input.data(),
+        mac_input.size(),
+        expected_mac);
+    if (!mac_ok) {
+        SecureZeroMemory(vault_key.data(), vault_key.size());
+        return false;
+    }
+
+    uint8_t diff = 0;
+    for (size_t i = 0; i < 32; ++i) {
+        diff |= static_cast<uint8_t>(expected_mac[i] ^ provided_mac[i]);
+    }
+    if (diff != 0) {
+        SecureZeroMemory(vault_key.data(), vault_key.size());
+        return false;
+    }
+
+    out_plaintext_utf8.resize(ct_len);
+    if (ct_len > 0) {
+        ApplySha256CtrXor(
+            vault_key,
+            nonce,
+            ciphertext,
+            ct_len,
+            reinterpret_cast<uint8_t*>(out_plaintext_utf8.data()));
+    }
+    SecureZeroMemory(vault_key.data(), vault_key.size());
+    return true;
+}
+
 } // namespace nismara::core::security

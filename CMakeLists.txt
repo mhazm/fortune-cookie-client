@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.20)
 # Enable MSVC_RUNTIME_LIBRARY target property support (CMP0091)
 cmake_policy(SET CMP0091 NEW)
 
-project(NismaraTracker VERSION 1.0.4 LANGUAGES C CXX)
+project(NismaraTracker VERSION 1.0.5 LANGUAGES C CXX)
 
 # Enforce 64-bit target architecture
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
@@ -55,6 +55,7 @@ set(NISMARA_SOURCES
     src/core/telemetry_state.cpp
     src/core/client_security.cpp
     src/core/config_manager.cpp
+    src/core/local_job_vault.cpp
     src/core/logger.cpp
     src/core/api_client.cpp
     src/core/discord_rpc.cpp
@@ -63,6 +64,7 @@ set(NISMARA_SOURCES
     src/core/scs_callbacks.cpp
     src/hooks/dx11_hook.cpp
     src/hooks/wndproc_hook.cpp
+    src/hooks/controller_hotkey.cpp
     src/ui/texture_manager.cpp
     src/ui/tablet_gui.cpp
     src/ui/web_surface_bridge.cpp
@@ -119,6 +121,7 @@ target_link_libraries(NismaraTracker PRIVATE
     dxguid.lib
     user32.lib
     gdi32.lib
+    winmm.lib
     winhttp.lib
     windowscodecs.lib
     ole32.lib

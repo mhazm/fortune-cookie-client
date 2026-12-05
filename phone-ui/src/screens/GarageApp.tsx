@@ -82,7 +82,7 @@ function getFleetStatusMeta(fl: FleetVehicle) {
     return {
       code: 'onservice',
       label: 'SEDANG DISERVIS',
-      shortLabel: 'ON SERVICE',
+      shortLabel: 'DISERVIS',
       bg: 'rgba(56, 189, 248, 0.18)',
       border: 'rgba(56, 189, 248, 0.38)',
       color: '#38bdf8',
@@ -93,7 +93,7 @@ function getFleetStatusMeta(fl: FleetVehicle) {
   if (rawStatus === 'need_maintenance' || fl.maintenance_needed || overdueByOdo) {
     return {
       code: 'need_maintenance',
-      label: 'PERLU SERVIS (NEED MAINT)',
+      label: 'PERLU SERVIS',
       shortLabel: 'WAJIB SERVIS',
       bg: 'rgba(248, 113, 113, 0.18)',
       border: 'rgba(248, 113, 113, 0.38)',
@@ -106,7 +106,7 @@ function getFleetStatusMeta(fl: FleetVehicle) {
     return {
       code: 'inactive',
       label: 'NONAKTIF',
-      shortLabel: 'INACTIVE',
+      shortLabel: 'NONAKTIF',
       bg: 'rgba(148, 163, 184, 0.16)',
       border: 'rgba(148, 163, 184, 0.3)',
       color: '#94a3b8',
@@ -133,7 +133,7 @@ export const GarageApp: React.FC<Props> = ({ telemetry, onBack, onSelectFleet })
   const isAts =
     (telemetry.game_id && telemetry.game_id.toLowerCase().includes('ats')) ||
     (telemetry.game_name && telemetry.game_name.toLowerCase().includes('american'));
-  const gameBadge = isAts ? 'ATS FLEET' : 'ETS2 FLEET';
+  const gameBadge = isAts ? 'ATS' : 'ETS2';
 
   const allFleets = telemetry.fleets || [];
   const fleets = allFleets.filter((f) =>
@@ -232,7 +232,7 @@ export const GarageApp: React.FC<Props> = ({ telemetry, onBack, onSelectFleet })
             <ArrowLeft size={14} />
             <span>Armada ({fleets.length})</span>
           </button>
-          <span style={{ fontSize: 13.5, fontWeight: 700, color: '#ffffff' }}>Inspector Armada</span>
+          <span style={{ fontSize: 13.5, fontWeight: 700, color: '#ffffff' }}>Detail Armada</span>
           <span
             style={{
               fontSize: 9.5,
@@ -243,7 +243,7 @@ export const GarageApp: React.FC<Props> = ({ telemetry, onBack, onSelectFleet })
               color: isThisActive ? '#34d399' : statusMeta.color,
             }}
           >
-            {isThisActive ? 'IN USE' : statusMeta.shortLabel}
+            {isThisActive ? 'DIPAKAI' : statusMeta.shortLabel}
           </span>
         </div>
 
@@ -330,7 +330,7 @@ export const GarageApp: React.FC<Props> = ({ telemetry, onBack, onSelectFleet })
                             color: '#34d399',
                           }}
                         >
-                          INSURED
+                          TERASURANSI
                         </span>
                       )}
                     </div>
@@ -365,7 +365,7 @@ export const GarageApp: React.FC<Props> = ({ telemetry, onBack, onSelectFleet })
                       borderRadius: 9,
                     }}
                   >
-                    <div style={{ fontSize: 9.5, color: '#94a3b8', fontWeight: 600 }}>CHASSIS / TIPE</div>
+                    <div style={{ fontSize: 9.5, color: '#94a3b8', fontWeight: 600 }}>SASIS / TIPE</div>
                     <div style={{ fontSize: 12, fontWeight: 800, color: '#ffffff', marginTop: 1 }}>
                       {selectedFleet.wheels || '4x2'} • {selectedFleet.model_type || 'truck'}
                     </div>
@@ -390,7 +390,7 @@ export const GarageApp: React.FC<Props> = ({ telemetry, onBack, onSelectFleet })
                 <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                   <CalendarClock size={13} color={statusMeta.color} />
                   <span style={{ fontSize: 10, fontWeight: 800, color: statusMeta.color, letterSpacing: '0.05em' }}>
-                    STATUS & JADWAL MAINTENANCE
+                    STATUS & JADWAL SERVIS
                   </span>
                 </div>
                 {selectedFleet.maintenance_needed ? (
@@ -424,18 +424,18 @@ export const GarageApp: React.FC<Props> = ({ telemetry, onBack, onSelectFleet })
 
               <div className="tabular-nums" style={{ display: 'flex', flexDirection: 'column', gap: 5, fontSize: 11 }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <span style={{ color: '#94a3b8' }}>Status Unit (`status`)</span>
+                  <span style={{ color: '#94a3b8' }}>Status Unit</span>
                   <span style={{ fontWeight: 800, color: statusMeta.color }}>{statusMeta.label}</span>
                 </div>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <span style={{ color: '#94a3b8' }}>Perlu Servis (`maintenance_needed`)</span>
+                  <span style={{ color: '#94a3b8' }}>Perlu Servis</span>
                   <span
                     style={{
                       fontWeight: 700,
                       color: selectedFleet.maintenance_needed ? '#f87171' : '#34d399',
                     }}
                   >
-                    {selectedFleet.maintenance_needed ? 'Ya (Harus Servis)' : 'Tidak (Normal)'}
+                    {selectedFleet.maintenance_needed ? 'Ya, perlu servis' : 'Tidak'}
                   </span>
                 </div>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
@@ -468,15 +468,15 @@ export const GarageApp: React.FC<Props> = ({ telemetry, onBack, onSelectFleet })
               <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                 <Wrench size={13} color="#34d399" />
                 <span style={{ fontSize: 10, fontWeight: 800, color: '#34d399', letterSpacing: '0.05em' }}>
-                  KEAUSAN KOMPONEN PERMANEN (UNFIXABLE WEAR)
+                  KEAUSAN PERMANEN
                 </span>
               </div>
 
               {[
-                { label: 'Mesin (Engine)', wear: Number(selectedFleet.unfix_engine || 0) },
-                { label: 'Transmisi (Gearbox)', wear: Number(selectedFleet.unfix_transmission || 0) },
-                { label: 'Sistem Rem (Brakes)', wear: Number(selectedFleet.unfix_brakes || 0) },
-                { label: 'Ban (Tires)', wear: Number(selectedFleet.unfix_tires || 0) },
+                { label: 'Mesin', wear: Number(selectedFleet.unfix_engine || 0) },
+                { label: 'Transmisi', wear: Number(selectedFleet.unfix_transmission || 0) },
+                { label: 'Rem', wear: Number(selectedFleet.unfix_brakes || 0) },
+                { label: 'Ban', wear: Number(selectedFleet.unfix_tires || 0) },
               ].map((part) => {
                 const wearPct = Math.max(0, Math.min(100, part.wear));
                 const barColor =
@@ -593,13 +593,13 @@ export const GarageApp: React.FC<Props> = ({ telemetry, onBack, onSelectFleet })
                         <span style={{ fontSize: 11, fontWeight: 700, color: '#f8fafc' }}>{m.label}</span>
                         <span style={{ fontSize: 10.5, fontWeight: 800, color: statusColor }}>
                           {isOverdue
-                            ? `LEWAT ${Math.round(Math.abs(remainKm)).toLocaleString('id-ID')} KM!`
+                            ? `LEWAT ${Math.round(Math.abs(remainKm)).toLocaleString('id-ID')} KM`
                             : `Sisa ${Math.round(remainKm).toLocaleString('id-ID')} km`}
                         </span>
                       </div>
 
                       <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 9.5, color: '#94a3b8' }}>
-                        <span>Target Servis di Odometer:</span>
+                        <span>Target servis di odometer:</span>
                         <span style={{ fontWeight: 700, color: '#cbd5e1' }}>
                           {Math.round(m.targetKm).toLocaleString('id-ID')} km
                         </span>
@@ -702,11 +702,11 @@ export const GarageApp: React.FC<Props> = ({ telemetry, onBack, onSelectFleet })
           }}
         >
           <ChevronLeft size={15} />
-          <span>Home</span>
+          <span>Beranda</span>
         </button>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-          <span style={{ fontSize: 13.5, fontWeight: 700, color: '#ffffff' }}>My Garage</span>
+          <span style={{ fontSize: 13.5, fontWeight: 700, color: '#ffffff' }}>Garasi</span>
           <span
             style={{
               fontSize: 9,
@@ -724,7 +724,7 @@ export const GarageApp: React.FC<Props> = ({ telemetry, onBack, onSelectFleet })
 
         <button
           onClick={() => window.nismara?.syncAccount?.()}
-          title="Sinkronisasi Ulang Garasi"
+          title="Perbarui Data Garasi"
           style={{
             display: 'flex',
             alignItems: 'center',
@@ -757,7 +757,7 @@ export const GarageApp: React.FC<Props> = ({ telemetry, onBack, onSelectFleet })
       >
         {(['overview', 'armada', 'fasilitas'] as const).map((t) => {
           const label =
-            t === 'overview' ? 'Overview' : t === 'armada' ? `Armada (${fleets.length})` : 'Fasilitas';
+            t === 'overview' ? 'Ringkasan' : t === 'armada' ? `Armada (${fleets.length})` : 'Fasilitas';
           const active = tab === t;
           return (
             <button
@@ -815,7 +815,7 @@ export const GarageApp: React.FC<Props> = ({ telemetry, onBack, onSelectFleet })
                       letterSpacing: '0.05em',
                     }}
                   >
-                    ACTIVE IN-GAME VEHICLE
+                    KENDARAAN AKTIF
                   </span>
                   <span
                     style={{
@@ -829,7 +829,7 @@ export const GarageApp: React.FC<Props> = ({ telemetry, onBack, onSelectFleet })
                       color: hasMatchedFleet ? '#34d399' : '#fbbf24',
                     }}
                   >
-                    {hasMatchedFleet ? 'MATCHED FLEET' : 'TRUK SEWA'}
+                    {hasMatchedFleet ? 'ARMADA TERDAFTAR' : 'SEWA'}
                   </span>
                 </div>
 
@@ -895,21 +895,18 @@ export const GarageApp: React.FC<Props> = ({ telemetry, onBack, onSelectFleet })
                         cursor: 'pointer',
                       }}
                     >
-                      Buka Inspector Armada Ini →
+                      Lihat Detail Armada →
                     </button>
                   </>
                 ) : (
                   <>
                     <div style={{ fontSize: 13.5, fontWeight: 800, color: '#fbbf24' }}>
                       {telemetry.truck_name
-                        ? `[UNREGISTERED] ${telemetry.truck_brand || ''} ${telemetry.truck_name}`
-                        : 'Tidak Ada Truk Terdeteksi'}
-                    </div>
-                    <div style={{ fontSize: 10.5, color: '#94a3b8', fontFamily: 'var(--font-mono)' }}>
-                      ID: {telemetry.truck_in_game_id || 'N/A'}
+                        ? `[SEWA] ${telemetry.truck_brand || ''} ${telemetry.truck_name}`
+                        : 'Belum Ada Kendaraan Terdeteksi'}
                     </div>
                     <div style={{ fontSize: 11, color: '#cbd5e1', lineHeight: 1.35 }}>
-                      Truk ini berstatus sewa (Quick Job) atau belum terdaftar di garasi {isAts ? 'ATS' : 'ETS2'} kamu.
+                      Kendaraan ini berstatus sewa atau belum terdaftar di garasi {isAts ? 'ATS' : 'ETS2'} kamu.
                     </div>
                   </>
                 )}
@@ -983,7 +980,7 @@ export const GarageApp: React.FC<Props> = ({ telemetry, onBack, onSelectFleet })
                 >
                   <div>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                      <span style={{ fontSize: 9.5, color: '#94a3b8', fontWeight: 600 }}>BRANKAS SAFEBOX</span>
+                      <span style={{ fontSize: 9.5, color: '#94a3b8', fontWeight: 600 }}>BRANKAS TIKET</span>
                       <span style={{ fontSize: 9, fontWeight: 800, color: '#facc15' }}>Lv.{safeboxLevel}</span>
                     </div>
                     <div style={{ fontSize: 13, fontWeight: 800, color: '#facc15', marginTop: 1 }}>
@@ -1052,7 +1049,7 @@ export const GarageApp: React.FC<Props> = ({ telemetry, onBack, onSelectFleet })
                     </span>
                   </div>
                   <div style={{ display: 'flex', justifyContent: 'space-between', color: '#cbd5e1' }}>
-                    <span>• Brankas Safebox (Lv.{safeboxLevel})</span>
+                    <span>• Brankas Tiket (Lv.{safeboxLevel})</span>
                     <span style={{ fontWeight: 700, color: '#ffffff' }}>
                       {Math.round(safeboxOpCost).toLocaleString('id-ID')} NC
                     </span>
@@ -1076,7 +1073,7 @@ export const GarageApp: React.FC<Props> = ({ telemetry, onBack, onSelectFleet })
                     fontSize: 11.5,
                   }}
                 >
-                  Tidak ada armada untuk game {isAts ? 'American Truck Simulator' : 'Euro Truck Simulator 2'} di garasi Anda.
+                  Belum ada armada {isAts ? 'ATS' : 'ETS2'} di garasi kamu.
                 </div>
               ) : (
                 fleets.map((fl) => {
@@ -1175,7 +1172,7 @@ export const GarageApp: React.FC<Props> = ({ telemetry, onBack, onSelectFleet })
                               color: '#34d399',
                             }}
                           >
-                            IN USE
+                            DIPAKAI
                           </span>
                         ) : (
                           <span
@@ -1235,7 +1232,9 @@ export const GarageApp: React.FC<Props> = ({ telemetry, onBack, onSelectFleet })
                       color: '#34d399',
                     }}
                   >
-                    {(rawGarage?.status || 'OPERATIONAL').toUpperCase()}
+                    {rawGarage?.status && rawGarage.status.toLowerCase() !== 'operational'
+                      ? rawGarage.status.toUpperCase()
+                      : 'AKTIF'}
                   </span>
                 </div>
 
@@ -1251,7 +1250,7 @@ export const GarageApp: React.FC<Props> = ({ telemetry, onBack, onSelectFleet })
                   }}
                 >
                   <div>
-                    <div style={{ fontSize: 9.5, color: '#94a3b8', fontWeight: 600 }}>TOTAL OPERATIONAL COST</div>
+                    <div style={{ fontSize: 9.5, color: '#94a3b8', fontWeight: 600 }}>TOTAL BIAYA OPERASIONAL</div>
                     <div style={{ fontSize: 17, fontWeight: 900, color: '#fde047', marginTop: 1 }}>
                       {Math.round(totalOpCost).toLocaleString('id-ID')} NC
                     </div>
@@ -1280,7 +1279,7 @@ export const GarageApp: React.FC<Props> = ({ telemetry, onBack, onSelectFleet })
                     </span>
                   </div>
                   <div style={{ display: 'flex', justifyContent: 'space-between', color: '#cbd5e1' }}>
-                    <span>Brankas Safebox (Lv.{safeboxLevel})</span>
+                    <span>Brankas Tiket (Lv.{safeboxLevel})</span>
                     <span style={{ fontWeight: 700, color: '#facc15' }}>
                       {Math.round(safeboxOpCost).toLocaleString('id-ID')} NC
                     </span>
@@ -1308,7 +1307,7 @@ export const GarageApp: React.FC<Props> = ({ telemetry, onBack, onSelectFleet })
                     </span>
                   </div>
                   <span className="tabular-nums" style={{ fontSize: 10, fontWeight: 700, color: '#94a3b8' }}>
-                    Op: {Math.round(fleetOpCost).toLocaleString('id-ID')} NC
+                    Biaya: {Math.round(fleetOpCost).toLocaleString('id-ID')} NC
                   </span>
                 </div>
 
@@ -1340,7 +1339,7 @@ export const GarageApp: React.FC<Props> = ({ telemetry, onBack, onSelectFleet })
                     </span>
                   </div>
                   <span className="tabular-nums" style={{ fontSize: 10, fontWeight: 700, color: '#94a3b8' }}>
-                    Op: {Math.round(fuelOpCost).toLocaleString('id-ID')} NC
+                    Biaya: {Math.round(fuelOpCost).toLocaleString('id-ID')} NC
                   </span>
                 </div>
                 <div className="tabular-nums" style={{ fontSize: 17, fontWeight: 800, color: '#ffffff' }}>
@@ -1385,21 +1384,21 @@ export const GarageApp: React.FC<Props> = ({ telemetry, onBack, onSelectFleet })
                   <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                     <Warehouse size={14} style={{ color: '#facc15' }} />
                     <span style={{ fontSize: 10.5, fontWeight: 800, color: '#facc15', letterSpacing: '0.04em' }}>
-                      BRANKAS SAFEBOX (Lv.{safeboxLevel})
+                      BRANKAS TIKET (Lv.{safeboxLevel})
                     </span>
                   </div>
                   <span className="tabular-nums" style={{ fontSize: 10, fontWeight: 700, color: '#94a3b8' }}>
-                    Op: {Math.round(safeboxOpCost).toLocaleString('id-ID')} NC
+                    Biaya: {Math.round(safeboxOpCost).toLocaleString('id-ID')} NC
                   </span>
                 </div>
                 <div className="tabular-nums" style={{ fontSize: 17, fontWeight: 800, color: '#facc15' }}>
                   {safeboxStock.toLocaleString('id-ID')}{' '}
                   <span style={{ fontSize: 11.5, color: '#94a3b8', fontWeight: 600 }}>
-                    Tiket (Kapasitas Reguler {maxPenaltyTickets})
+                    Tiket (Kapasitas {maxPenaltyTickets})
                   </span>
                 </div>
                 <div style={{ fontSize: 11, color: '#94a3b8', lineHeight: 1.35 }}>
-                  1 Tiket Safebox menghapus 1 Poin Penalti secara gratis melalui aplikasi Penalty Points.
+                  1 tiket menghapus 1 poin penalti secara gratis lewat aplikasi Penalti.
                 </div>
               </div>
             </>

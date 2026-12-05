@@ -12,6 +12,8 @@ import {
   KeyRound,
   Sliders,
   AlertTriangle,
+  Keyboard,
+  Gamepad2,
 } from 'lucide-react';
 
 interface Props {
@@ -33,66 +35,78 @@ export const SettingsApp: React.FC<Props> = ({ telemetry, onBack }) => {
       : rawToken.length > 8
       ? `${rawToken.slice(0, 8)}••••••••••••`
       : 'NSM-••••••••••••'
-    : 'Belum Dikonfigurasi';
+    : 'Belum Terhubung';
 
   const isAuth = telemetry.account_authenticated !== false && Boolean(telemetry.driver_name);
-  const osVersion = telemetry.os_version || 'Nismara OS v1.0.4-beta';
-  const buildVersion = telemetry.build_version || 'Build 1.0.4-beta-x64';
-  const pluginVersion = telemetry.plugin_version || '1.0.4-beta';
+  const osVersion = (telemetry.os_version || 'Nismara OS 1.0').replace(/-beta/gi, '');
+  const pluginVersion = (telemetry.plugin_version || '1.0.5').replace(/-beta/gi, '');
 
-  // 9 Hardcore Simulation Parameters from ProfileValidator (tablet_gui.cpp:3415-3484)
+  const isNoTrailerMode = telemetry.job_category === 'coach' || telemetry.job_category === 'car';
+
+  // Hardcore Simulation Parameters from ProfileValidator (8 for Coach/Road Trip, 9 for Truck)
   const hcChecks = [
     {
-      label: 'Traffic Aktif',
-      cvar: 'g_traffic >= 1',
+      label: 'Lalu Lintas Aktif',
+      cvar: 'Lalu lintas aktif di game',
       ok: telemetry.hc_traffic_ok !== false,
+      truckOnly: false,
     },
     {
       label: 'Simulasi Kelelahan',
-      cvar: 'g_fatigue = 1',
+      cvar: 'Aktif di menu Gameplay',
       ok: telemetry.hc_fatigue_ok !== false,
+      truckOnly: false,
     },
     {
-      label: 'Pelanggaran / Polisi',
-      cvar: 'g_police = 1',
+      label: 'Pelanggaran Lalu Lintas',
+      cvar: 'Aktif di menu Gameplay',
       ok: telemetry.hc_police_ok !== false,
+      truckOnly: false,
     },
     {
       label: 'Kesulitan Parkir',
-      cvar: 'Skilled Parking',
+      cvar: 'Parkir manual (Skilled)',
       ok: telemetry.hc_parking_ok !== false,
+      truckOnly: false,
     },
     {
-      label: 'Road Events',
-      cvar: 'Min. 10%',
+      label: 'Kejadian di Jalan',
+      cvar: 'Minimal 10%',
       ok: telemetry.hc_road_events_ok !== false,
+      truckOnly: false,
     },
     {
-      label: 'Probabilitas Hujan',
-      cvar: 'Min. 10%',
+      label: 'Peluang Hujan',
+      cvar: 'Minimal 10%',
       ok: telemetry.hc_rain_prob_ok !== false,
+      truckOnly: false,
     },
     {
-      label: 'Advanced Trailer Coupling',
-      cvar: 'Coupling = 1',
+      label: 'Pasang Trailer Realistis',
+      cvar: isNoTrailerMode ? 'Khusus Truk (opsional di Bus / Road Trip)' : 'Aktif di menu Gameplay (Khusus Truk)',
       ok: telemetry.hc_advanced_coupling_ok !== false,
+      truckOnly: true,
     },
     {
       label: 'Konsumsi BBM Realistis',
-      cvar: 'Realistic Fuel = 1',
+      cvar: 'Aktif di menu Gameplay',
       ok: telemetry.hc_fuel_simulation_ok !== false,
+      truckOnly: false,
     },
     {
       label: 'Simulasi Rem Angin',
-      cvar: 'Air Brakes = 1',
+      cvar: 'Aktif di menu Gameplay',
       ok: telemetry.hc_air_brake_ok !== false,
+      truckOnly: false,
     },
   ];
 
-  const passedCount = hcChecks.filter((c) => c.ok).length;
+  const requiredChecks = isNoTrailerMode ? hcChecks.filter((c) => !c.truckOnly) : hcChecks;
+  const totalRequired = requiredChecks.length;
+  const passedCount = requiredChecks.filter((c) => c.ok).length;
   const forbiddenModsFound = Boolean(telemetry.hc_forbidden_mods_found);
   const forbiddenModsList = telemetry.hc_forbidden_mods_list || '';
-  const hardcoreEligible = passedCount === hcChecks.length && !forbiddenModsFound;
+  const hardcoreEligible = passedCount === totalRequired && !forbiddenModsFound;
 
   const handleToggleAutoLock = () => {
     window.nismara?.setAutoLock?.(!autoLock);
@@ -154,10 +168,10 @@ export const SettingsApp: React.FC<Props> = ({ telemetry, onBack }) => {
           }}
         >
           <ChevronLeft size={15} />
-          <span>Home</span>
+          <span>Beranda</span>
         </button>
         <span style={{ fontSize: 13.5, fontWeight: 700, color: '#ffffff', letterSpacing: '-0.01em' }}>
-          Settings
+          Pengaturan
         </span>
         <span
           className="tabular-nums"
@@ -222,7 +236,7 @@ export const SettingsApp: React.FC<Props> = ({ telemetry, onBack }) => {
             gap: 4,
           }}
         >
-          <span>Hardcore ({passedCount}/9)</span>
+          <span>Hardcore ({passedCount}/{totalRequired})</span>
         </button>
       </div>
 
@@ -277,10 +291,10 @@ export const SettingsApp: React.FC<Props> = ({ telemetry, onBack }) => {
               >
                 <div style={{ flex: 1 }}>
                   <div style={{ fontSize: 12, fontWeight: 700, color: '#f8fafc' }}>
-                    Selalu buka di Lock Screen (F11)
+                    Kunci layar saat ditutup ({telemetry.toggle_hotkey_label || 'F11'})
                   </div>
                   <div style={{ fontSize: 10.5, color: '#94a3b8', marginTop: 2, lineHeight: 1.3 }}>
-                    Kunci otomatis layar Companion Phone saat ditutup dengan F11.
+                    Kunci otomatis layar Companion Phone saat ditutup.
                   </div>
                 </div>
 
@@ -316,6 +330,208 @@ export const SettingsApp: React.FC<Props> = ({ telemetry, onBack }) => {
               </div>
             </div>
 
+            {/* 1b. PINTASAN TOMBOL (Keyboard / Mouse + Gamepad / Steering Wheel) */}
+            <div
+              style={{
+                backgroundColor: 'var(--surface-card)',
+                borderRadius: 15,
+                border: '1px solid var(--border-subtle)',
+                padding: '12px 13px',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 9,
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <Keyboard size={13} style={{ color: '#a78bfa' }} />
+                <span
+                  style={{
+                    fontSize: 10.5,
+                    fontWeight: 800,
+                    color: '#a78bfa',
+                    letterSpacing: '0.05em',
+                  }}
+                >
+                  PINTASAN BUKA HP
+                </span>
+              </div>
+
+              {/* Slot 1: Keyboard / Mouse */}
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 8,
+                  backgroundColor: 'var(--surface-card-elevated)',
+                  borderRadius: 10,
+                  padding: '8px 10px',
+                  border: telemetry.keyboard_capture_active
+                    ? '1px solid rgba(56, 189, 248, 0.7)'
+                    : '1px solid rgba(255, 255, 255, 0.06)',
+                }}
+              >
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ fontSize: 10, color: '#94a3b8', fontWeight: 600 }}>Keyboard / Mouse</div>
+                  <div style={{ fontSize: 12, fontWeight: 700, color: telemetry.keyboard_capture_active ? '#38bdf8' : '#f8fafc', marginTop: 1 }}>
+                    {telemetry.keyboard_capture_active
+                      ? 'Tekan tombol baru...'
+                      : telemetry.toggle_hotkey_label || 'F11'}
+                  </div>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexShrink: 0 }}>
+                  {telemetry.keyboard_capture_active ? (
+                    <button
+                      onClick={() => window.nismara?.cancelKeyboardCapture?.()}
+                      style={{
+                        fontSize: 10,
+                        fontWeight: 700,
+                        color: '#fca5a5',
+                        backgroundColor: 'rgba(239, 68, 68, 0.16)',
+                        border: '1px solid rgba(239, 68, 68, 0.35)',
+                        borderRadius: 7,
+                        padding: '4px 8px',
+                        cursor: 'pointer',
+                      }}
+                    >
+                      Batal
+                    </button>
+                  ) : (
+                    <>
+                      <button
+                        onClick={() => window.nismara?.startKeyboardCapture?.()}
+                        style={{
+                          fontSize: 10,
+                          fontWeight: 700,
+                          color: '#38bdf8',
+                          backgroundColor: 'rgba(56, 189, 248, 0.14)',
+                          border: '1px solid rgba(56, 189, 248, 0.35)',
+                          borderRadius: 7,
+                          padding: '4px 8px',
+                          cursor: 'pointer',
+                        }}
+                      >
+                        Ubah
+                      </button>
+                      {(telemetry.toggle_hotkey_label && telemetry.toggle_hotkey_label !== 'F11') && (
+                        <button
+                          onClick={() => window.nismara?.resetKeyboardHotkey?.()}
+                          style={{
+                            fontSize: 10,
+                            fontWeight: 700,
+                            color: '#94a3b8',
+                            backgroundColor: 'rgba(148, 163, 184, 0.12)',
+                            border: '1px solid rgba(148, 163, 184, 0.25)',
+                            borderRadius: 7,
+                            padding: '4px 7px',
+                            cursor: 'pointer',
+                          }}
+                        >
+                          F11
+                        </button>
+                      )}
+                    </>
+                  )}
+                </div>
+              </div>
+
+              {/* Slot 2: Gamepad / Steering Wheel */}
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 8,
+                  backgroundColor: 'var(--surface-card-elevated)',
+                  borderRadius: 10,
+                  padding: '8px 10px',
+                  border: telemetry.controller_capture_active
+                    ? '1px solid rgba(52, 211, 153, 0.7)'
+                    : '1px solid rgba(255, 255, 255, 0.06)',
+                }}
+              >
+                <div style={{ minWidth: 0, flex: 1 }}>
+                  <div style={{ fontSize: 10, color: '#94a3b8', fontWeight: 600, display: 'flex', alignItems: 'center', gap: 4 }}>
+                    <Gamepad2 size={10} />
+                    <span>Gamepad / Setir</span>
+                  </div>
+                  <div
+                    style={{
+                      fontSize: 11.5,
+                      fontWeight: 700,
+                      color: telemetry.controller_capture_active
+                        ? '#34d399'
+                        : telemetry.toggle_controller_label
+                        ? '#f8fafc'
+                        : '#64748b',
+                      marginTop: 1,
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
+                    {telemetry.controller_capture_active
+                      ? 'Tekan tombol di setir...'
+                      : telemetry.toggle_controller_label || 'Belum diatur'}
+                  </div>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexShrink: 0 }}>
+                  {telemetry.controller_capture_active ? (
+                    <button
+                      onClick={() => window.nismara?.cancelControllerCapture?.()}
+                      style={{
+                        fontSize: 10,
+                        fontWeight: 700,
+                        color: '#fca5a5',
+                        backgroundColor: 'rgba(239, 68, 68, 0.16)',
+                        border: '1px solid rgba(239, 68, 68, 0.35)',
+                        borderRadius: 7,
+                        padding: '4px 8px',
+                        cursor: 'pointer',
+                      }}
+                    >
+                      Batal
+                    </button>
+                  ) : (
+                    <>
+                      <button
+                        onClick={() => window.nismara?.startControllerCapture?.()}
+                        style={{
+                          fontSize: 10,
+                          fontWeight: 700,
+                          color: '#34d399',
+                          backgroundColor: 'rgba(16, 185, 129, 0.14)',
+                          border: '1px solid rgba(16, 185, 129, 0.35)',
+                          borderRadius: 7,
+                          padding: '4px 8px',
+                          cursor: 'pointer',
+                        }}
+                      >
+                        Rekam
+                      </button>
+                      {telemetry.toggle_controller_bind && (
+                        <button
+                          onClick={() => window.nismara?.clearControllerBind?.()}
+                          style={{
+                            fontSize: 10,
+                            fontWeight: 700,
+                            color: '#fca5a5',
+                            backgroundColor: 'rgba(239, 68, 68, 0.12)',
+                            border: '1px solid rgba(239, 68, 68, 0.25)',
+                            borderRadius: 7,
+                            padding: '4px 7px',
+                            cursor: 'pointer',
+                          }}
+                        >
+                          Hapus
+                        </button>
+                      )}
+                    </>
+                  )}
+                </div>
+              </div>
+            </div>
+
             {/* 2. AUTENTIKASI & AKUN DRIVER (tablet_gui.cpp:3486-3530) */}
             <div
               style={{
@@ -339,7 +555,7 @@ export const SettingsApp: React.FC<Props> = ({ telemetry, onBack }) => {
                       letterSpacing: '0.05em',
                     }}
                   >
-                    AUTENTIKASI & AKUN DRIVER
+                    AKUN DRIVER
                   </span>
                 </div>
                 <span
@@ -355,7 +571,7 @@ export const SettingsApp: React.FC<Props> = ({ telemetry, onBack }) => {
                       : '1px solid rgba(251, 191, 36, 0.35)',
                   }}
                 >
-                  {isAuth ? 'TERHUBUNG' : 'BELUM SINKRON'}
+                  {isAuth ? 'TERHUBUNG' : 'BELUM MASUK'}
                 </span>
               </div>
 
@@ -378,7 +594,7 @@ export const SettingsApp: React.FC<Props> = ({ telemetry, onBack }) => {
                   </span>
                 </div>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <span style={{ fontSize: 10.5, color: '#94a3b8' }}>Status Sinkronisasi</span>
+                  <span style={{ fontSize: 10.5, color: '#94a3b8' }}>Pembaruan Terakhir</span>
                   <span
                     className="tabular-nums"
                     style={{
@@ -388,8 +604,8 @@ export const SettingsApp: React.FC<Props> = ({ telemetry, onBack }) => {
                     }}
                   >
                     {telemetry.last_sync_timestamp
-                      ? `Sinkron (${telemetry.last_sync_timestamp})`
-                      : telemetry.account_status_message || 'Menunggu Sinkronisasi'}
+                      ? `Diperbarui (${telemetry.last_sync_timestamp})`
+                      : 'Belum diperbarui'}
                   </span>
                 </div>
               </div>
@@ -405,7 +621,7 @@ export const SettingsApp: React.FC<Props> = ({ telemetry, onBack }) => {
                   }}
                 >
                   <span style={{ fontSize: 10.5, color: '#94a3b8', fontWeight: 600 }}>
-                    Sesi Driver (Terenkripsi DPAPI)
+                    Sesi Login Driver
                   </span>
                   {hasToken && (
                     <span
@@ -415,7 +631,7 @@ export const SettingsApp: React.FC<Props> = ({ telemetry, onBack }) => {
                         color: '#34d399',
                       }}
                     >
-                      LOCKED
+                      AMAN
                     </span>
                   )}
                 </div>
@@ -455,7 +671,7 @@ export const SettingsApp: React.FC<Props> = ({ telemetry, onBack }) => {
                 }}
               >
                 <RefreshCw size={13} className={isSyncing ? 'animate-spin' : ''} />
-                <span>{isSyncing ? 'Menyinkronkan Akun...' : 'Sinkronkan Ulang Akun'}</span>
+                <span>{isSyncing ? 'Memperbarui Akun...' : 'Perbarui Data Akun'}</span>
               </button>
             </div>
 
@@ -488,7 +704,6 @@ export const SettingsApp: React.FC<Props> = ({ telemetry, onBack }) => {
               {[
                 { k: 'Perangkat', v: 'Companion Phone', mono: false },
                 { k: 'Sistem Operasi', v: osVersion, mono: false },
-                { k: 'Versi Build', v: buildVersion, mono: true },
                 {
                   k: 'Game Simulasi',
                   v: telemetry.game_name || 'Euro Truck Simulator 2',
@@ -499,7 +714,6 @@ export const SettingsApp: React.FC<Props> = ({ telemetry, onBack }) => {
                   v: telemetry.server_mode || 'Singleplayer',
                   mono: false,
                 },
-                { k: 'Telemetry SDK', v: 'SCS Telemetry SDK v1.01', mono: true },
               ].map((row, idx) => (
                 <div
                   key={row.k}
@@ -578,14 +792,14 @@ export const SettingsApp: React.FC<Props> = ({ telemetry, onBack }) => {
                       : '1px solid rgba(251, 113, 133, 0.35)',
                   }}
                 >
-                  {hardcoreEligible ? 'ELIGIBLE' : 'TIDAK VALID'}
+                  {hardcoreEligible ? 'MEMENUHI' : 'BELUM SESUAI'}
                 </span>
               </div>
 
               <div style={{ fontSize: 11, color: '#cbd5e1', lineHeight: 1.35 }}>
                 {hardcoreEligible
-                  ? 'Seluruh 9 parameter konfigurasi profil game memenuhi standar Hardcore Nismara.'
-                  : `Terpenuhi ${passedCount} dari 9 parameter wajib. Sesuaikan pengaturan gameplay atau config.cfg lalu pindai ulang.`}
+                  ? `Semua ${totalRequired} pengaturan game sudah sesuai aturan Hardcore Nismara.`
+                  : `Baru ${passedCount} dari ${totalRequired} pengaturan yang sesuai. Ubah di menu Gameplay game, status diperbarui otomatis atau klik tombol di bawah.`}
               </div>
 
               <button
@@ -608,7 +822,7 @@ export const SettingsApp: React.FC<Props> = ({ telemetry, onBack }) => {
               >
                 <RefreshCw size={12} className={isScanning ? 'animate-spin' : ''} />
                 <span>
-                  {isScanning ? 'Memindai Profil Game...' : 'Pindai Ulang Profil Game (Rescan)'}
+                  {isScanning ? 'Memeriksa Pengaturan...' : 'Cek Ulang Pengaturan Game'}
                 </span>
               </button>
             </div>
@@ -634,7 +848,7 @@ export const SettingsApp: React.FC<Props> = ({ telemetry, onBack }) => {
                 )}
                 <div>
                   <div style={{ fontSize: 11.5, fontWeight: 700, color: '#ffffff' }}>
-                    Validasi Mod Game
+                    Pemeriksaan Mod
                   </div>
                   <div
                     style={{
@@ -656,7 +870,7 @@ export const SettingsApp: React.FC<Props> = ({ telemetry, onBack }) => {
                   color: forbiddenModsFound ? '#fb7185' : '#34d399',
                 }}
               >
-                {forbiddenModsFound ? 'FAIL' : 'PASS'}
+                {forbiddenModsFound ? 'DITOLAK' : 'AMAN'}
               </span>
             </div>
 
@@ -690,18 +904,20 @@ export const SettingsApp: React.FC<Props> = ({ telemetry, onBack }) => {
                       letterSpacing: '0.05em',
                     }}
                   >
-                    PARAMETER SIMULASI (9 CVARS)
+                    SYARAT PENGATURAN GAME
                   </span>
                 </div>
                 <span
                   className="tabular-nums"
                   style={{ fontSize: 10, fontWeight: 700, color: '#94a3b8' }}
                 >
-                  {passedCount}/9 OK
+                  {passedCount}/{totalRequired} Sesuai
                 </span>
               </div>
 
-              {hcChecks.map((item, idx) => (
+              {hcChecks.map((item, idx) => {
+                const isOptionalHere = isNoTrailerMode && item.truckOnly;
+                return (
                 <div
                   key={item.label}
                   style={{
@@ -720,7 +936,6 @@ export const SettingsApp: React.FC<Props> = ({ telemetry, onBack }) => {
                       style={{
                         fontSize: 9.5,
                         color: '#64748b',
-                        fontFamily: 'var(--font-mono)',
                       }}
                     >
                       {item.cvar}
@@ -728,22 +943,25 @@ export const SettingsApp: React.FC<Props> = ({ telemetry, onBack }) => {
                   </div>
 
                   <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-                    {item.ok ? (
+                    {isOptionalHere ? (
+                      <span style={{ fontSize: 9.5, fontWeight: 700, color: '#94a3b8' }}>OPSIONAL</span>
+                    ) : item.ok ? (
                       <>
                         <CheckCircle2 size={13} style={{ color: '#34d399' }} />
-                        <span style={{ fontSize: 10, fontWeight: 700, color: '#34d399' }}>OK</span>
+                        <span style={{ fontSize: 10, fontWeight: 700, color: '#34d399' }}>SESUAI</span>
                       </>
                     ) : (
                       <>
                         <XCircle size={13} style={{ color: '#fb7185' }} />
                         <span style={{ fontSize: 10, fontWeight: 700, color: '#fb7185' }}>
-                          OFF
+                          BELUM
                         </span>
                       </>
                     )}
                   </div>
                 </div>
-              ))}
+                );
+              })}
             </div>
           </>
         )}

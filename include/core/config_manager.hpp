@@ -11,6 +11,9 @@ struct PluginConfig {
     std::string api_base_url{};
     std::string steam_id{}; // Prepared for future automatic SteamID64 verification
     int toggle_hotkey_vk{0x7A}; // Default: VK_F11 (0x7A)
+    int toggle_hotkey_mod{0};   // Bitmask: 1=Ctrl, 2=Alt, 4=Shift
+    std::string toggle_controller_bind{};  // e.g. "xinput:0x0020" or "joy:046D:C24F:btn:12"
+    std::string toggle_controller_label{}; // Human-friendly display name
     bool overlay_start_visible{false};
 
     // iPhone 16 OS Customization
@@ -46,6 +49,12 @@ public:
      * @brief Resolves the plugin directory and loads nismara_config.dat if present.
      */
     bool Load();
+
+    /**
+     * @brief Lightweight file-mtime check that reloads non-sensitive UI preferences
+     *        (wallpapers, hotkeys, Discord RPC) if Nismara Companion updated config.dat.
+     */
+    bool ReloadIfModified();
 
     /**
      * @brief Persists current configuration to nismara_config.dat.
@@ -84,6 +93,13 @@ public:
     void SetHomescreenWallpaper(const std::string& spec);
     void SetPhoneFrameColor(int color_index);
     void SetAutoLockOnClose(bool auto_lock);
+    void SetToggleHotkey(int vk, int mod);
+    void SetToggleControllerBind(const std::string& bind, const std::string& label);
+
+    /**
+     * @brief Formats a Windows virtual-key code + modifier bitmask into a user-friendly label (e.g. "F11", "Ctrl + F9").
+     */
+    static std::string FormatHotkeyLabel(int vk, int mod);
 
     /**
      * @brief Returns the resolved absolute path of nismara_config.dat
@@ -117,6 +133,24 @@ public:
     std::filesystem::path GetCompanionDataDirectory() const;
 
     /**
+     * @brief Returns the active local job vault directory
+     *        (%LOCALAPPDATA%\Nismara Companion\data\jobs).
+     */
+    std::filesystem::path GetJobsVaultDirectory() const;
+
+    /**
+     * @brief Returns the Write-Ahead Outbox directory for completed/canceled jobs awaiting sync
+     *        (%LOCALAPPDATA%\Nismara Companion\data\pending_jobs).
+     */
+    std::filesystem::path GetPendingJobsDirectory() const;
+
+    /**
+     * @brief Returns the quarantine directory for permanently rejected/corrupted outbox files
+     *        (%LOCALAPPDATA%\Nismara Companion\data\quarantine_jobs).
+     */
+    std::filesystem::path GetQuarantineJobsDirectory() const;
+
+    /**
      * @brief Returns the centralized Nismara Companion logs directory
      *        (%LOCALAPPDATA%\Nismara Companion\logs).
      */
@@ -144,6 +178,9 @@ private:
     PluginConfig config_{};
     std::filesystem::path game_user_dir_{};
     std::filesystem::path companion_data_dir_{};
+    std::filesystem::path jobs_vault_dir_{};
+    std::filesystem::path pending_jobs_dir_{};
+    std::filesystem::path quarantine_jobs_dir_{};
     std::filesystem::path companion_logs_dir_{};
     std::filesystem::path config_path_{};
     std::filesystem::path session_path_{};

@@ -49,14 +49,16 @@ export const DispatchApp: React.FC<Props> = ({ telemetry, onBack }) => {
   const accumTrailerDmg = (telemetry.job_accum_trailer_damage ?? 0) * 100;
 
   const isCoach = telemetry.job_category === 'coach';
+  const isCar = telemetry.job_category === 'car';
   const coachStops = Array.isArray(telemetry.coach_stops) ? telemetry.coach_stops : [];
   const coachSatisfaction = telemetry.coach_satisfaction ?? 100;
   const comfortScore = telemetry.comfort_score ?? 100;
 
   const isAts =
     !isCoach &&
+    !isCar &&
     (telemetry.game_id === 'ats' || telemetry.game_id === 'amtrucks' || telemetry.game_id === '2');
-  const realMilesSpeedLimit = isCoach ? 110 : isAts ? 130 : 100;
+  const realMilesSpeedLimit = isCar ? 140 : isCoach ? 110 : isAts ? 130 : 100;
   const invalidSpeedLimit = 180;
 
   const overspeedSec = telemetry.overspeed_continuous_sec || 0;
@@ -73,7 +75,7 @@ export const DispatchApp: React.FC<Props> = ({ telemetry, onBack }) => {
   const fuelUsedL = telemetry.job_fuel_consumed_liters || 0;
   const avgLPer100Km = drivenKm > 5 ? (fuelUsedL / drivenKm) * 100 : 0;
 
-  const cvarList = isCoach
+  const cvarList = isCoach || isCar
     ? [
         telemetry.hc_traffic_ok,
         telemetry.hc_fatigue_ok,
@@ -95,14 +97,14 @@ export const DispatchApp: React.FC<Props> = ({ telemetry, onBack }) => {
         telemetry.hc_fuel_simulation_ok,
         telemetry.hc_air_brake_ok,
       ];
-  const totalRequiredCvars = isCoach ? 8 : 9;
+  const totalRequiredCvars = isCoach || isCar ? 8 : 9;
   const passedCvars = cvarList.filter(Boolean).length;
   const allCvarsOk = passedCvars === totalRequiredCvars && !telemetry.hc_forbidden_mods_found;
 
   const hcDisqualified =
     Boolean(telemetry.hardcore_disqualified) ||
     telemetry.hardcore_eligible_at_start === false ||
-    (!isCoach && Boolean(telemetry.hardcore_auto_park_used)) ||
+    (!isCoach && !isCar && Boolean(telemetry.hardcore_auto_park_used)) ||
     Boolean(telemetry.hardcore_warp_detected) ||
     Boolean(telemetry.hc_forbidden_mods_found) ||
     (isCoach && coachSatisfaction < 60) ||
@@ -117,6 +119,17 @@ export const DispatchApp: React.FC<Props> = ({ telemetry, onBack }) => {
   const isResumedJob = Boolean(
     telemetry.is_resumed_job || telemetry.active_job_sync_status?.toLowerCase().includes('resumed')
   );
+
+  const formatSyncStatus = (raw?: string, active?: boolean): string => {
+    const val = (raw || '').toLowerCase();
+    if (!val) return active ? 'Berjalan' : 'Siap Mencatat';
+    if (val.includes('offline') || val.includes('queue') || val.includes('vault')) return 'Mode Offline';
+    if (val.includes('resumed')) return 'Dilanjutkan';
+    if (val.includes('syncing') || val.includes('saving')) return 'Menyimpan...';
+    if (val.includes('error') || val.includes('fail')) return 'Menunggu Koneksi';
+    if (val.includes('idle') || val.includes('ready') || val.includes('standby')) return 'Siap Mencatat';
+    return active ? 'Berjalan' : 'Siap Mencatat';
+  };
 
   return (
     <div
@@ -162,10 +175,10 @@ export const DispatchApp: React.FC<Props> = ({ telemetry, onBack }) => {
           }}
         >
           <ChevronLeft size={15} />
-          <span>Home</span>
+          <span>Beranda</span>
         </button>
         <span style={{ fontSize: 13.5, fontWeight: 700, color: '#ffffff', letterSpacing: '-0.01em' }}>
-          Jobs & Dispatch
+          Tugas & Pengiriman
         </span>
         <span
           style={{
@@ -179,9 +192,47 @@ export const DispatchApp: React.FC<Props> = ({ telemetry, onBack }) => {
             color: hasActiveJob ? (isResumedJob ? '#38bdf8' : '#fbbf24') : '#38bdf8',
           }}
         >
-          {hasActiveJob ? (isResumedJob ? 'RESUMED' : 'ONGOING') : 'STANDBY'}
+          {hasActiveJob ? (isResumedJob ? 'DILANJUTKAN' : 'BERJALAN') : 'SIAP'}
         </span>
       </div>
+
+      {/* Offline / Local Vault Queue Pill */}
+      {(telemetry.is_offline_mode || (telemetry.pending_offline_jobs_count || 0) > 0) && (
+        <div
+          style={{
+            marginTop: 8,
+            padding: '6px 10px',
+            borderRadius: 9,
+            backgroundColor: 'rgba(245, 158, 11, 0.14)',
+            border: '1px solid rgba(245, 158, 11, 0.35)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 8,
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <span
+              style={{
+                width: 7,
+                height: 7,
+                borderRadius: '50%',
+                backgroundColor: '#f59e0b',
+                display: 'inline-block',
+                flexShrink: 0,
+              }}
+            />
+            <span style={{ fontSize: 10.5, fontWeight: 700, color: '#fcd34d' }}>
+              {(telemetry.pending_offline_jobs_count || 0) > 0
+                ? `${telemetry.pending_offline_jobs_count} Tugas Menunggu Terkirim`
+                : 'Mode Offline'}
+            </span>
+          </div>
+          <span style={{ fontSize: 9.5, color: '#fde68a', fontWeight: 600 }}>
+            Tersimpan di PC
+          </span>
+        </div>
+      )}
 
       {/* Segmented Control: [Waybill Rute] [Slip Paycheck] */}
       <div
@@ -209,7 +260,7 @@ export const DispatchApp: React.FC<Props> = ({ telemetry, onBack }) => {
             transition: 'all 0.16s ease',
           }}
         >
-          {hasActiveJob ? (isResumedJob ? 'Kontrak Dilanjutkan' : 'Kontrak Aktif') : 'Status Dispatch'}
+          {hasActiveJob ? (isResumedJob ? 'Tugas Dilanjutkan' : 'Tugas Aktif') : 'Status Tugas'}
         </button>
         <button
           onClick={() => setTab('receipt')}
@@ -225,7 +276,7 @@ export const DispatchApp: React.FC<Props> = ({ telemetry, onBack }) => {
             transition: 'all 0.16s ease',
           }}
         >
-          Slip Paycheck {hasReceipt ? '•' : ''}
+          Slip Gaji {hasReceipt ? '•' : ''}
         </button>
       </div>
 
@@ -283,13 +334,13 @@ export const DispatchApp: React.FC<Props> = ({ telemetry, onBack }) => {
                           letterSpacing: '0.06em',
                         }}
                       >
-                        DISPATCH TELEMETRY READY
+                        PELACAK SIAP
                       </div>
                       <div style={{ fontSize: 15, fontWeight: 800, color: '#ffffff', marginTop: 1 }}>
-                        Standby / Cab Free Roam
+                        Mode Bebas
                       </div>
                       <div style={{ fontSize: 10.5, color: '#94a3b8', marginTop: 1 }}>
-                        Ambil kontrak di Freight, Cargo, atau External Market.
+                        Ambil pekerjaan di Freight Market, Cargo Market, atau External Market.
                       </div>
                     </div>
                   </div>
@@ -322,9 +373,9 @@ export const DispatchApp: React.FC<Props> = ({ telemetry, onBack }) => {
                         padding: '7px 9px',
                       }}
                     >
-                      <div style={{ fontSize: 9, color: '#94a3b8', fontWeight: 600 }}>STATUS TRACKER</div>
+                      <div style={{ fontSize: 9, color: '#94a3b8', fontWeight: 600 }}>STATUS PENCATATAN</div>
                       <div style={{ fontSize: 11, fontWeight: 700, color: '#e2e8f0', marginTop: 1 }}>
-                        {telemetry.active_job_sync_status || 'Siap Mencatat'}
+                        {formatSyncStatus(telemetry.active_job_sync_status, false)}
                       </div>
                     </div>
                   </div>
@@ -344,7 +395,7 @@ export const DispatchApp: React.FC<Props> = ({ telemetry, onBack }) => {
                         cursor: 'pointer',
                       }}
                     >
-                      Lihat Slip Paycheck Pengiriman Terakhir →
+                      Lihat Slip Gaji Terakhir →
                     </button>
                   )}
                 </div>
@@ -380,7 +431,7 @@ export const DispatchApp: React.FC<Props> = ({ telemetry, onBack }) => {
                         color: hasMatchedFleet ? '#34d399' : '#fbbf24',
                       }}
                     >
-                      {hasMatchedFleet ? `UNIT [${telemetry.fleet_number}]` : 'TRUK SEWA'}
+                      {hasMatchedFleet ? `UNIT [${telemetry.fleet_number}]` : 'SEWA'}
                     </span>
                   </div>
 
@@ -400,18 +451,18 @@ export const DispatchApp: React.FC<Props> = ({ telemetry, onBack }) => {
                       </span>
                     </div>
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                      <span style={{ color: '#94a3b8' }}>Validasi 9 Parameter Cvars</span>
+                      <span style={{ color: '#94a3b8' }}>Pengaturan Hardcore</span>
                       <span
                         style={{
                           fontWeight: 800,
                           color: allCvarsOk ? '#34d399' : '#fbbf24',
                         }}
                       >
-                        {passedCvars}/9 Parameter {allCvarsOk ? '(Hardcore Ready)' : '(Mode Reguler)'}
+                        {passedCvars}/{totalRequiredCvars} Terpenuhi {allCvarsOk ? '(Siap Hardcore)' : '(Reguler)'}
                       </span>
                     </div>
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                      <span style={{ color: '#94a3b8' }}>Bonus Perks Aktif</span>
+                      <span style={{ color: '#94a3b8' }}>Bonus Aktif</span>
                       <span style={{ fontWeight: 700, color: '#fde047' }}>
                         {telemetry.nismara_plus_active ? 'Nismara+ (+15%)' : 'Standar'}
                         {telemetry.nc_boost_active ? ' + Voucher' : ''}
@@ -466,7 +517,7 @@ export const DispatchApp: React.FC<Props> = ({ telemetry, onBack }) => {
                         ≤ {realMilesSpeedLimit} km/h
                       </div>
                       <div style={{ fontSize: 9, color: '#64748b' }}>
-                        Cooldown 20 dtk • Coach ≤110
+                        Toleransi 20 dtk • Coach ≤110 • Road Trip ≤140
                       </div>
                     </div>
 
@@ -477,7 +528,7 @@ export const DispatchApp: React.FC<Props> = ({ telemetry, onBack }) => {
                         padding: '7px 9px',
                       }}
                     >
-                      <div style={{ fontSize: 9, color: '#94a3b8' }}>BATAS AMAN DAMAGE</div>
+                      <div style={{ fontSize: 9, color: '#94a3b8' }}>BATAS KERUSAKAN</div>
                       <div style={{ fontSize: 11, fontWeight: 800, color: '#f8fafc', marginTop: 1 }}>
                         Kargo &lt;6% • Truk &lt;11%
                       </div>
@@ -491,11 +542,11 @@ export const DispatchApp: React.FC<Props> = ({ telemetry, onBack }) => {
                         padding: '7px 9px',
                       }}
                     >
-                      <div style={{ fontSize: 9, color: '#94a3b8' }}>ANTI-FARMING CAP</div>
+                      <div style={{ fontSize: 9, color: '#94a3b8' }}>BATAS JARAK UPAH</div>
                       <div style={{ fontSize: 11.5, fontWeight: 800, color: '#38bdf8', marginTop: 1 }}>
                         Maks +25% Rute
                       </div>
-                      <div style={{ fontSize: 9, color: '#64748b' }}>Dari Planned KM</div>
+                      <div style={{ fontSize: 9, color: '#64748b' }}>Dari jarak rute</div>
                     </div>
                   </div>
                 </div>
@@ -528,7 +579,7 @@ export const DispatchApp: React.FC<Props> = ({ telemetry, onBack }) => {
                           letterSpacing: '0.05em',
                         }}
                       >
-                        WAYBILL #{telemetry.active_job_db_id || 'LIVE'}
+                        TUGAS #{telemetry.active_job_db_id || 'AKTIF'}
                       </span>
                     </div>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
@@ -559,7 +610,7 @@ export const DispatchApp: React.FC<Props> = ({ telemetry, onBack }) => {
                             border: '1px solid rgba(16, 185, 129, 0.4)',
                           }}
                         >
-                          ☁ {telemetry.checkpoint_status}
+                          ☁ Progres Tersimpan
                         </span>
                       )}
                       {telemetry.is_special_job && (
@@ -573,7 +624,7 @@ export const DispatchApp: React.FC<Props> = ({ telemetry, onBack }) => {
                             color: '#fb7185',
                           }}
                         >
-                          2X SPECIAL
+                          2X SPESIAL
                         </span>
                       )}
                       <span
@@ -586,7 +637,7 @@ export const DispatchApp: React.FC<Props> = ({ telemetry, onBack }) => {
                           color: '#34d399',
                         }}
                       >
-                        {telemetry.active_job_sync_status || 'ONGOING'}
+                        {formatSyncStatus(telemetry.active_job_sync_status, true).toUpperCase()}
                       </span>
                     </div>
                   </div>
@@ -594,7 +645,11 @@ export const DispatchApp: React.FC<Props> = ({ telemetry, onBack }) => {
                   <div>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                       <div style={{ fontSize: 16, fontWeight: 800, color: '#ffffff', lineHeight: 1.2 }}>
-                        {isCoach ? 'Layanan Penumpang Coach' : telemetry.cargo || 'General Freight'}
+                        {isCoach
+                          ? 'Layanan Penumpang Coach'
+                          : isCar
+                          ? telemetry.cargo || 'Perjalanan Road Trip'
+                          : telemetry.cargo || 'Kargo Umum'}
                       </div>
                       {isCoach && (
                         <span
@@ -611,20 +666,37 @@ export const DispatchApp: React.FC<Props> = ({ telemetry, onBack }) => {
                           COACH
                         </span>
                       )}
+                      {isCar && (
+                        <span
+                          style={{
+                            fontSize: 9,
+                            fontWeight: 800,
+                            padding: '2px 6px',
+                            borderRadius: 5,
+                            backgroundColor: 'rgba(245, 158, 11, 0.2)',
+                            color: '#fbbf24',
+                            border: '1px solid rgba(245, 158, 11, 0.35)',
+                          }}
+                        >
+                          ROAD TRIP
+                        </span>
+                      )}
                     </div>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 7, marginTop: 4, flexWrap: 'wrap' }}>
                       <span className="tabular-nums" style={{ fontSize: 11, color: '#cbd5e1', fontWeight: 600 }}>
                         {isCoach
-                          ? `Penumpang: ${telemetry.coach_total_passengers || 0} Pax`
-                          : `Tonase: ${((telemetry.cargo_mass_kg || 0) / 1000).toFixed(1)} Ton`}
+                          ? `Penumpang: ${telemetry.coach_total_passengers || 0} Orang`
+                          : isCar
+                          ? 'Mode: Road Trip'
+                          : `Berat: ${((telemetry.cargo_mass_kg || 0) / 1000).toFixed(1)} Ton`}
                       </span>
                       <span style={{ color: '#475569' }}>•</span>
                       <span style={{ fontSize: 11, color: '#38bdf8', fontWeight: 700 }}>
-                        {telemetry.job_market || (isCoach ? 'Bus Company Job' : 'Freight Market')}
+                        {telemetry.job_market || (isCoach ? 'Bus Company' : isCar ? 'Road Trip' : 'Freight Market')}
                       </span>
                       <span style={{ color: '#475569' }}>•</span>
                       <span style={{ fontSize: 10.5, color: '#34d399', fontWeight: 700 }}>
-                        {hasMatchedFleet ? `[${telemetry.fleet_number}]` : isCoach ? 'Bus Sewa' : 'Truk Sewa'}
+                        {hasMatchedFleet ? `[${telemetry.fleet_number}]` : isCoach ? 'Bus Sewa' : isCar ? 'Mobil Sewa' : 'Truk Sewa'}
                       </span>
                     </div>
                   </div>
@@ -644,10 +716,10 @@ export const DispatchApp: React.FC<Props> = ({ telemetry, onBack }) => {
                   >
                     <div>
                       <div style={{ fontSize: 9, color: '#fde68a', fontWeight: 700 }}>
-                        ESTIMASI UPAH DASAR KARGO
+                        ESTIMASI UPAH DASAR
                       </div>
                       <div style={{ fontSize: 10, color: '#94a3b8', marginTop: 1 }}>
-                        Tarif: {lockedRate.toFixed(2)} NC/km • Cap: {maxCapKm.toLocaleString('id-ID')} km
+                        Tarif: {lockedRate.toFixed(2)} NC/km • Maks: {maxCapKm.toLocaleString('id-ID')} km
                       </div>
                     </div>
                     <div style={{ textAlign: 'right' }}>
@@ -688,7 +760,7 @@ export const DispatchApp: React.FC<Props> = ({ telemetry, onBack }) => {
 
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
                     <div style={{ minWidth: 0, flex: 1 }}>
-                      <div style={{ fontSize: 9, color: '#34d399', fontWeight: 800 }}>KOTA ASAL (ORIGIN)</div>
+                      <div style={{ fontSize: 9, color: '#34d399', fontWeight: 800 }}>KOTA ASAL</div>
                       <div
                         style={{
                           fontSize: 13.5,
@@ -699,7 +771,7 @@ export const DispatchApp: React.FC<Props> = ({ telemetry, onBack }) => {
                           textOverflow: 'ellipsis',
                         }}
                       >
-                        {telemetry.city_src || 'Origin'}
+                        {telemetry.city_src || 'Asal'}
                       </div>
                       <div
                         style={{
@@ -717,7 +789,7 @@ export const DispatchApp: React.FC<Props> = ({ telemetry, onBack }) => {
                     <ArrowRight size={17} color="#fbbf24" style={{ flexShrink: 0 }} />
 
                     <div style={{ minWidth: 0, flex: 1, textAlign: 'right' }}>
-                      <div style={{ fontSize: 9, color: '#fbbf24', fontWeight: 800 }}>TUJUAN (DESTINATION)</div>
+                      <div style={{ fontSize: 9, color: '#fbbf24', fontWeight: 800 }}>KOTA TUJUAN</div>
                       <div
                         style={{
                           fontSize: 13.5,
@@ -728,7 +800,7 @@ export const DispatchApp: React.FC<Props> = ({ telemetry, onBack }) => {
                           textOverflow: 'ellipsis',
                         }}
                       >
-                        {telemetry.city_dst || 'Destination'}
+                        {telemetry.city_dst || 'Tujuan'}
                       </div>
                       <div
                         style={{
@@ -767,8 +839,8 @@ export const DispatchApp: React.FC<Props> = ({ telemetry, onBack }) => {
                     >
                       <span>
                         {isInGraceInvalid
-                          ? `⚠ >${invalidSpeedLimit} km/h! Turunkan kecepatan:`
-                          : `⏱ >${realMilesSpeedLimit} km/h! Cooldown Real Miles:`}
+                          ? `Melebihi ${invalidSpeedLimit} km/h, turunkan kecepatan:`
+                          : `Di atas ${realMilesSpeedLimit} km/h, sisa toleransi:`}
                       </span>
                       <span style={{ fontSize: 12.5, fontWeight: 900 }}>
                         {isInGraceInvalid
@@ -842,7 +914,7 @@ export const DispatchApp: React.FC<Props> = ({ telemetry, onBack }) => {
                           }}
                         >
                           <div style={{ fontSize: 8.5, color: '#94a3b8', fontWeight: 700 }}>
-                            KENYAMANAN (G-FORCE)
+                            KENYAMANAN BERKENDARA
                           </div>
                           <div
                             className="tabular-nums"
@@ -932,7 +1004,7 @@ export const DispatchApp: React.FC<Props> = ({ telemetry, onBack }) => {
                                         color: (st.delayMinutes || 0) > 0 ? '#f87171' : '#34d399',
                                       }}
                                     >
-                                      {(st.delayMinutes || 0) > 0 ? `+${st.delayMinutes}m` : 'ON TIME'}
+                                      {(st.delayMinutes || 0) > 0 ? `+${st.delayMinutes}m` : 'TEPAT WAKTU'}
                                     </span>
                                   )}
                                 </div>
@@ -941,6 +1013,44 @@ export const DispatchApp: React.FC<Props> = ({ telemetry, onBack }) => {
                           })}
                         </div>
                       )}
+                    </div>
+                  )}
+
+                  {/* Road Trip Driving Comfort Strip */}
+                  {isCar && (
+                    <div
+                      style={{
+                        backgroundColor: 'var(--surface-card-elevated)',
+                        borderRadius: 10,
+                        padding: '7px 10px',
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                      }}
+                    >
+                      <div>
+                        <div style={{ fontSize: 8.5, color: '#94a3b8', fontWeight: 700 }}>
+                          KENYAMANAN BERKENDARA
+                        </div>
+                        <div style={{ fontSize: 9, color: '#64748b', marginTop: 1 }}>
+                          Rem keras: {telemetry.harsh_braking_count || 0} • Belok tajam: {telemetry.sharp_turn_count || 0}
+                        </div>
+                      </div>
+                      <span
+                        className="tabular-nums"
+                        style={{
+                          fontSize: 13.5,
+                          fontWeight: 900,
+                          color:
+                            comfortScore >= 85
+                              ? '#34d399'
+                              : comfortScore >= 65
+                              ? '#fbbf24'
+                              : '#f87171',
+                        }}
+                      >
+                        {Math.round(comfortScore)}/100
+                      </span>
                     </div>
                   )}
 
@@ -1034,7 +1144,7 @@ export const DispatchApp: React.FC<Props> = ({ telemetry, onBack }) => {
                         letterSpacing: '0.05em',
                       }}
                     >
-                      KECEPATAN & AKUMULASI DAMAGE
+                      KECEPATAN & KERUSAKAN
                     </span>
                     <span
                       style={{
@@ -1129,7 +1239,7 @@ export const DispatchApp: React.FC<Props> = ({ telemetry, onBack }) => {
                         padding: '6px 8px',
                       }}
                     >
-                      <div style={{ fontSize: 8.5, color: '#94a3b8' }}>TOP SPEED</div>
+                      <div style={{ fontSize: 8.5, color: '#94a3b8' }}>KECEPATAN MAKS</div>
                       <div
                         style={{
                           fontWeight: 800,
@@ -1140,7 +1250,7 @@ export const DispatchApp: React.FC<Props> = ({ telemetry, onBack }) => {
                         {topSpeedKmh} km/h {isAts ? `(${Math.round(topSpeedKmh / 1.609344)} mph)` : ''}
                       </div>
                       <div style={{ fontSize: 8, color: '#64748b' }}>
-                        Overspeed: {Math.round(telemetry.hardcore_speeding_seconds || 0)}s
+                        Melebihi batas: {Math.round(telemetry.hardcore_speeding_seconds || 0)} dtk
                       </div>
                     </div>
                     <div
@@ -1190,7 +1300,7 @@ export const DispatchApp: React.FC<Props> = ({ telemetry, onBack }) => {
                           color: hcDisqualified ? '#f87171' : '#34d399',
                         }}
                       >
-                        {hcDisqualified ? 'GUGUR (Disqualified)' : 'ELIGIBLE (+25% NC)'}
+                        {hcDisqualified ? 'GUGUR' : 'MEMENUHI (Hingga +100% NC)'}
                       </span>
                     </div>
 
@@ -1218,15 +1328,15 @@ export const DispatchApp: React.FC<Props> = ({ telemetry, onBack }) => {
                         ) : (
                           <AlertTriangle size={11} color="#fbbf24" />
                         )}
-                        <span>{totalRequiredCvars} Parameter ({passedCvars}/{totalRequiredCvars})</span>
+                        <span>Pengaturan ({passedCvars}/{totalRequiredCvars})</span>
                       </div>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-                        {(!telemetry.hardcore_auto_park_used || isCoach) && !telemetry.hardcore_warp_detected ? (
+                        {(!telemetry.hardcore_auto_park_used || isCoach || isCar) && !telemetry.hardcore_warp_detected ? (
                           <CheckCircle2 size={11} color="#34d399" />
                         ) : (
                           <XCircle size={11} color="#f87171" />
                         )}
-                        <span>{isCoach ? 'Kepuasan ≥ 60% & No Warp' : 'Tanpa AutoPark/Warp'}</span>
+                        <span>{isCoach ? 'Kepuasan ≥ 60% & Tanpa Warp' : isCar ? 'Tanpa Warp' : 'Tanpa Auto Park / Warp'}</span>
                       </div>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
                         {!isRaceMiles && !isInvalidSpeed ? (
@@ -1256,10 +1366,10 @@ export const DispatchApp: React.FC<Props> = ({ telemetry, onBack }) => {
                         <span>
                           {telemetry.hardcore_disqualify_reason ||
                             (telemetry.hardcore_eligible_at_start === false
-                              ? 'Pengaturan awal tidak memenuhi kriteria Hardcore'
+                              ? 'Pengaturan awal tidak memenuhi syarat Hardcore'
                               : isInvalidSpeed
-                              ? `Kecepatan melebihi batas Real Miles (${isAts ? '80 mph / 129 km/h' : '100 km/h'})`
-                              : 'Diskualifikasi simulasi Hardcore')}
+                              ? `Kecepatan melebihi batas Real Miles (${realMilesSpeedLimit} km/h)`
+                              : 'Tidak memenuhi syarat Hardcore')}
                         </span>
                       </div>
                     )}
@@ -1288,10 +1398,10 @@ export const DispatchApp: React.FC<Props> = ({ telemetry, onBack }) => {
               >
                 <Receipt size={32} color="#94a3b8" />
                 <div style={{ fontSize: 14, fontWeight: 800, color: '#ffffff' }}>
-                  Belum Ada Slip Paycheck
+                  Belum Ada Slip Gaji
                 </div>
                 <p style={{ fontSize: 11.5, color: '#94a3b8', lineHeight: 1.4, margin: 0 }}>
-                  Selesaikan minimal 1 pengantaran kargo pada sesi ini untuk melihat rincian pendapatan bersih, evaluasi bintang Hardcore, potongan BBM, dan pajak VTC.
+                  Selesaikan satu perjalanan di sesi ini untuk melihat rincian gaji, penilaian Hardcore, biaya servis, dan pajak.
                 </p>
               </div>
             ) : (
@@ -1319,7 +1429,7 @@ export const DispatchApp: React.FC<Props> = ({ telemetry, onBack }) => {
                           letterSpacing: '0.05em',
                         }}
                       >
-                        SLIP GAJI JOB #{telemetry.last_receipt_job_id || '-'}
+                        SLIP GAJI #{telemetry.last_receipt_job_id || '-'}
                       </span>
                     </div>
                     <span
@@ -1340,7 +1450,7 @@ export const DispatchApp: React.FC<Props> = ({ telemetry, onBack }) => {
                   <div>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                       <div style={{ fontSize: 14.5, fontWeight: 800, color: '#ffffff' }}>
-                        Kontrak Selesai ({telemetry.last_receipt_game_mode || telemetry.server_mode || 'Singleplayer'})
+                        Tugas Selesai ({telemetry.last_receipt_game_mode || telemetry.server_mode || 'Singleplayer'})
                       </div>
                       {telemetry.last_receipt_job_category === 'coach' && (
                         <span
@@ -1354,6 +1464,20 @@ export const DispatchApp: React.FC<Props> = ({ telemetry, onBack }) => {
                           }}
                         >
                           COACH
+                        </span>
+                      )}
+                      {telemetry.last_receipt_job_category === 'car' && (
+                        <span
+                          style={{
+                            fontSize: 9,
+                            fontWeight: 800,
+                            padding: '1px 6px',
+                            borderRadius: 5,
+                            backgroundColor: 'rgba(245, 158, 11, 0.2)',
+                            color: '#fbbf24',
+                          }}
+                        >
+                          ROAD TRIP
                         </span>
                       )}
                     </div>
@@ -1399,7 +1523,7 @@ export const DispatchApp: React.FC<Props> = ({ telemetry, onBack }) => {
                   >
                     {[
                       {
-                        label: 'Upah Dasar Kargo',
+                        label: 'Upah Dasar',
                         val: telemetry.last_receipt_base_nc || 0,
                         positive: true,
                       },
@@ -1409,12 +1533,12 @@ export const DispatchApp: React.FC<Props> = ({ telemetry, onBack }) => {
                         positive: true,
                       },
                       {
-                        label: 'Bonus Simulasi Hardcore',
+                        label: 'Bonus Hardcore',
                         val: telemetry.last_receipt_hardcore_nc || 0,
                         positive: true,
                       },
                       {
-                        label: 'Bonus Perks & Booster',
+                        label: 'Bonus Nismara+ & Voucher',
                         val: telemetry.last_receipt_nplus_nc || 0,
                         positive: true,
                       },
@@ -1516,7 +1640,7 @@ export const DispatchApp: React.FC<Props> = ({ telemetry, onBack }) => {
                         color: telemetry.last_receipt_is_hardcore ? '#34d399' : '#94a3b8',
                       }}
                     >
-                      {telemetry.last_receipt_stars_total || 0}/25 ★ ({telemetry.last_receipt_hardcore_points || 0} HP)
+                      {Number(telemetry.last_receipt_stars_total || 0).toFixed(2).replace(/\.?0+$/, '')}/5 ★ ({telemetry.last_receipt_hardcore_points || 0} Poin HC)
                     </span>
                   </div>
 
@@ -1541,15 +1665,19 @@ export const DispatchApp: React.FC<Props> = ({ telemetry, onBack }) => {
                       {
                         label:
                           telemetry.last_receipt_job_category === 'coach'
-                            ? 'Kepuasan Penumpang'
-                            : 'Beban Tonase Kargo',
+                            ? 'Layanan & Kenyamanan'
+                            : telemetry.last_receipt_job_category === 'car'
+                            ? 'Kenyamanan Berkendara'
+                            : 'Berat Kargo',
                         stars: telemetry.last_receipt_stars_mass || 0,
                       },
                       {
                         label:
                           telemetry.last_receipt_job_category === 'coach'
-                            ? 'Keamanan Armada (Damage)'
-                            : 'Keamanan Kargo (Damage)',
+                            ? 'Kondisi Bus'
+                            : telemetry.last_receipt_job_category === 'car'
+                            ? 'Kondisi Mobil & Paket'
+                            : 'Kondisi Truk & Kargo',
                         stars: telemetry.last_receipt_stars_damage || 0,
                       },
                       { label: 'Efisiensi Bahan Bakar', stars: telemetry.last_receipt_stars_fuel || 0 },
@@ -1567,15 +1695,20 @@ export const DispatchApp: React.FC<Props> = ({ telemetry, onBack }) => {
                         }}
                       >
                         <span style={{ color: '#cbd5e1', fontSize: 10.5 }}>{row.label}</span>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 2 }}>
-                          {[1, 2, 3, 4, 5].map((idx) => (
-                            <Star
-                              key={idx}
-                              size={11}
-                              fill={idx <= row.stars ? '#fbbf24' : 'transparent'}
-                              color={idx <= row.stars ? '#fbbf24' : '#475569'}
-                            />
-                          ))}
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 2 }}>
+                            {[1, 2, 3, 4, 5].map((idx) => (
+                              <Star
+                                key={idx}
+                                size={11}
+                                fill={idx <= Math.round(row.stars) ? '#fbbf24' : 'transparent'}
+                                color={idx <= Math.round(row.stars) ? '#fbbf24' : '#475569'}
+                              />
+                            ))}
+                          </div>
+                          <span style={{ fontSize: 9.5, color: '#94a3b8', fontWeight: 700, minWidth: 22, textAlign: 'right' }}>
+                            {Number(row.stars || 0).toFixed(2).replace(/\.?0+$/, '')}
+                          </span>
                         </div>
                       </div>
                     ))}

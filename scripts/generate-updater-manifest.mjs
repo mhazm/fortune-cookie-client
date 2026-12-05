@@ -51,9 +51,11 @@ const tag = (args.tag || "").trim();
 const baseUrl = (args["base-url"] || "https://releases.nismara.web.id").trim().replace(/\/+$/, "");
 const artifactsDir = path.resolve(args["artifacts-dir"] || "./release-staging");
 const outDir = path.resolve(args["out-dir"] || "./release-manifests");
+const rawNotes = (args.notes || "").trim();
 const notes =
-  (args.notes || "").trim() ||
-  `Official Release ${tag} of Nismara Companion & NismaraTracker In-Game Plugin.`;
+  rawNotes && rawNotes.toLowerCase() !== "true" && rawNotes.toLowerCase() !== "false"
+    ? rawNotes
+    : `Official Release ${tag} of Nismara Companion & NismaraTracker In-Game Plugin.`;
 
 if (!tag) {
   console.error("ERROR: --tag is required (e.g. --tag v1.0.5)");
