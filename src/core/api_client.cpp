@@ -8,7 +8,7 @@
 #include "ui/texture_manager.hpp"
 
 #ifndef NISMARA_VERSION
-#define NISMARA_VERSION "1.0.5-beta"
+#define NISMARA_VERSION "1.0.6-beta"
 #endif
 
 #include <windows.h>

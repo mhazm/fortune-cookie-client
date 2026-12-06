@@ -889,7 +889,7 @@ void WebSurfaceBridge::DispatchTelemetry() {
         j["has_driver_token"] = !cfg.driver_token.empty();
         j["api_base_url"] = "Nismara Official Cloud (Secured)";
 #ifndef NISMARA_VERSION
-#define NISMARA_VERSION "1.0.5-beta"
+#define NISMARA_VERSION "1.0.6-beta"
 #endif
         j["plugin_version"] = NISMARA_VERSION;
         j["os_version"] = std::string("Nismara OS v") + NISMARA_VERSION;

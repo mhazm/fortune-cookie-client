@@ -39,7 +39,7 @@ export const SettingsApp: React.FC<Props> = ({ telemetry, onBack }) => {
 
   const isAuth = telemetry.account_authenticated !== false && Boolean(telemetry.driver_name);
   const osVersion = (telemetry.os_version || 'Nismara OS 1.0').replace(/-beta/gi, '');
-  const pluginVersion = (telemetry.plugin_version || '1.0.5').replace(/-beta/gi, '');
+  const pluginVersion = (telemetry.plugin_version || '1.0.6').replace(/-beta/gi, '');
 
   const isNoTrailerMode = telemetry.job_category === 'coach' || telemetry.job_category === 'car';
 

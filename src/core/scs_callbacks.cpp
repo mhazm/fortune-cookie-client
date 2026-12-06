@@ -297,6 +297,25 @@ void ApplyLocalVaultResumeToSnapshot(
     s.job_accum_vehicle_damage = std::max(s.job_accum_vehicle_damage, r.accum_vehicle_damage);
     s.job_accum_trailer_damage = std::max(s.job_accum_trailer_damage, r.accum_trailer_damage);
     s.job_accum_cargo_damage = std::max(s.job_accum_cargo_damage, r.accum_cargo_damage);
+    // Reset wear baselines to uninitialized sentinel (-1) so first post-resume telemetry tick seeds baseline
+    // without counting pre-existing truck/trailer wear as new crash damage.
+    s.job_prev_wear_engine = -1.0f;
+    s.job_prev_wear_transmission = -1.0f;
+    s.job_prev_wear_cabin = -1.0f;
+    s.job_prev_wear_chassis = -1.0f;
+    s.job_prev_wear_wheels = -1.0f;
+    s.job_prev_wear_trailer_chassis = -1.0f;
+    s.job_prev_wear_trailer_body = -1.0f;
+    s.job_prev_wear_trailer_wheels = -1.0f;
+    s.job_prev_cargo_damage = -1.0f;
+    s.job_accum_wear_engine = 0.0f;
+    s.job_accum_wear_transmission = 0.0f;
+    s.job_accum_wear_cabin = 0.0f;
+    s.job_accum_wear_chassis = s.job_accum_vehicle_damage;
+    s.job_accum_wear_wheels = 0.0f;
+    s.job_accum_wear_trailer_chassis = s.job_accum_trailer_damage;
+    s.job_accum_wear_trailer_body = 0.0f;
+    s.job_accum_wear_trailer_wheels = 0.0f;
     s.hardcore_eligible_at_start = r.hardcore_eligible_at_start;
     if (r.hardcore_disqualified) {
         s.hardcore_disqualified = true;
@@ -1280,10 +1299,21 @@ SCSAPI_VOID OnChannelWear(
     const float wear = std::clamp(value->value_float.value, 0.0f, 1.0f);
 
     nismara::core::TelemetryState::Instance().Write([name, wear](nismara::core::TelemetrySnapshot& s) {
+        // Only accumulate discrete incident/collision damage occurring DURING the job:
+        // - `prev_w < 0.0f` is an uninitialized baseline sentinel (first sample after job start, resume, or trailer couple).
+        // - Natural road/mileage wear in ETS2/ATS (especially 1.49+ permanent wear) creeps up in tiny ticks (< 0.002 = 0.2%).
+        // - Cargo (comp_group == 2) has no natural road wear, so any positive delta counts.
+        // - Wheel/tire wear (`wear_wheels`, `wear_trailer_wheels`) is excluded from vehicle/trailer crash damage (Trucky parity).
+        constexpr float kMinImpactWearDelta = 0.002f; // 0.2% discrete jump in a single tick
         auto update_cumulative = [&s](float current_w, float& prev_w, float& accum_w, int comp_group) {
-            if (s.job_active) {
-                if (current_w > prev_w) {
-                    const float delta = current_w - prev_w;
+            if (prev_w < 0.0f) {
+                prev_w = current_w;
+                return;
+            }
+            if (s.job_active && current_w > prev_w) {
+                const float delta = current_w - prev_w;
+                const bool counts_as_damage = (comp_group == 2) ? (delta > 0.0f) : (delta >= kMinImpactWearDelta);
+                if (counts_as_damage) {
                     accum_w = std::clamp(accum_w + delta, 0.0f, 1.0f);
                     if (delta * 100.0f >= 0.5f) {
                         RecordCollisionWearDelta(comp_group, delta * 100.0f, s.pos_x, s.pos_z);
@@ -1301,7 +1331,7 @@ SCSAPI_VOID OnChannelWear(
             update_cumulative(wear, s.job_prev_wear_chassis, s.job_accum_wear_chassis, 0);
         } else if (std::strcmp(name, SCS_TELEMETRY_TRUCK_CHANNEL_wear_wheels) == 0) {
             s.wear_wheels = wear;
-            update_cumulative(wear, s.job_prev_wear_wheels, s.job_accum_wear_wheels, 0);
+            s.job_prev_wear_wheels = wear; // Tire wear is natural consumption, excluded from crash damage
         } else if (std::strcmp(name, SCS_TELEMETRY_TRUCK_CHANNEL_wear_engine) == 0) {
             s.wear_engine = wear;
             update_cumulative(wear, s.job_prev_wear_engine, s.job_accum_wear_engine, 0);
@@ -1319,7 +1349,7 @@ SCSAPI_VOID OnChannelWear(
         } else if (std::strcmp(name, SCS_TELEMETRY_TRAILER_CHANNEL_wear_wheels) == 0) {
             s.wear_trailer_wheels = wear;
             s.wear_trailer = std::max({s.wear_trailer_chassis, s.wear_trailer_body, s.wear_trailer_wheels});
-            update_cumulative(wear, s.job_prev_wear_trailer_wheels, s.job_accum_wear_trailer_wheels, 1);
+            s.job_prev_wear_trailer_wheels = wear; // Trailer tire wear excluded from crash damage
         } else if (std::strcmp(name, SCS_TELEMETRY_TRAILER_CHANNEL_cargo_damage) == 0 ||
                    std::strcmp(name, SCS_TELEMETRY_JOB_CHANNEL_cargo_damage) == 0) {
             s.cargo_damage = wear;
@@ -1328,16 +1358,16 @@ SCSAPI_VOID OnChannelWear(
 
         if (s.job_active) {
             s.job_accum_vehicle_damage = std::max({
+                s.job_accum_vehicle_damage,
                 s.job_accum_wear_engine,
                 s.job_accum_wear_transmission,
                 s.job_accum_wear_cabin,
-                s.job_accum_wear_chassis,
-                s.job_accum_wear_wheels
+                s.job_accum_wear_chassis
             });
             s.job_accum_trailer_damage = std::max({
+                s.job_accum_trailer_damage,
                 s.job_accum_wear_trailer_chassis,
-                s.job_accum_wear_trailer_body,
-                s.job_accum_wear_trailer_wheels
+                s.job_accum_wear_trailer_body
             });
         }
     });
@@ -1359,9 +1389,10 @@ SCSAPI_VOID OnChannelTrailerConnected(
             s.wear_trailer_chassis = 0.0f;
             s.wear_trailer_body = 0.0f;
             s.wear_trailer_wheels = 0.0f;
-            s.job_prev_wear_trailer_chassis = 0.0f;
-            s.job_prev_wear_trailer_body = 0.0f;
-            s.job_prev_wear_trailer_wheels = 0.0f;
+            // Use sentinel (-1) so re-coupling a pre-worn owned trailer seeds baseline instead of logging fake damage
+            s.job_prev_wear_trailer_chassis = -1.0f;
+            s.job_prev_wear_trailer_body = -1.0f;
+            s.job_prev_wear_trailer_wheels = -1.0f;
         }
     });
 }
@@ -1870,34 +1901,29 @@ SCSAPI_VOID OnTelemetryConfiguration(
                     }
                 } catch (...) {}
 
-                // Initialize cumulative damage baseline from current wear at job start
+                // Initialize cumulative damage baseline from current wear at job start;
+                // accumulators MUST start at 0.0f so pre-existing wear is never billed as new job damage.
                 s.job_prev_wear_engine = s.wear_engine;
                 s.job_prev_wear_transmission = s.wear_transmission;
                 s.job_prev_wear_cabin = s.wear_cabin;
                 s.job_prev_wear_chassis = s.wear_chassis;
                 s.job_prev_wear_wheels = s.wear_wheels;
-                s.job_prev_wear_trailer_chassis = s.wear_trailer_chassis;
-                s.job_prev_wear_trailer_body = s.wear_trailer_body;
-                s.job_prev_wear_trailer_wheels = s.wear_trailer_wheels;
+                s.job_prev_wear_trailer_chassis = s.trailer_connected ? s.wear_trailer_chassis : -1.0f;
+                s.job_prev_wear_trailer_body = s.trailer_connected ? s.wear_trailer_body : -1.0f;
+                s.job_prev_wear_trailer_wheels = s.trailer_connected ? s.wear_trailer_wheels : -1.0f;
                 s.job_prev_cargo_damage = s.cargo_damage;
 
-                s.job_accum_wear_engine = s.wear_engine;
-                s.job_accum_wear_transmission = s.wear_transmission;
-                s.job_accum_wear_cabin = s.wear_cabin;
-                s.job_accum_wear_chassis = s.wear_chassis;
-                s.job_accum_wear_wheels = s.wear_wheels;
-                s.job_accum_wear_trailer_chassis = s.wear_trailer_chassis;
-                s.job_accum_wear_trailer_body = s.wear_trailer_body;
-                s.job_accum_wear_trailer_wheels = s.wear_trailer_wheels;
-                s.job_accum_vehicle_damage = std::max({
-                    s.wear_engine,
-                    s.wear_transmission,
-                    s.wear_cabin,
-                    s.wear_chassis,
-                    s.wear_wheels
-                });
-                s.job_accum_trailer_damage = s.wear_trailer;
-                s.job_accum_cargo_damage = s.cargo_damage;
+                s.job_accum_wear_engine = 0.0f;
+                s.job_accum_wear_transmission = 0.0f;
+                s.job_accum_wear_cabin = 0.0f;
+                s.job_accum_wear_chassis = 0.0f;
+                s.job_accum_wear_wheels = 0.0f;
+                s.job_accum_wear_trailer_chassis = 0.0f;
+                s.job_accum_wear_trailer_body = 0.0f;
+                s.job_accum_wear_trailer_wheels = 0.0f;
+                s.job_accum_vehicle_damage = 0.0f;
+                s.job_accum_trailer_damage = 0.0f;
+                s.job_accum_cargo_damage = 0.0f;
 
                 should_post_start = true;
                 start_req.game_id = (s.game_id == "ats" || s.game_id == "amtrucks") ? "2" : "1";
@@ -2156,14 +2182,12 @@ SCSAPI_VOID OnTelemetryConfiguration(
                 s.job_prev_wear_cabin = s.wear_cabin;
                 s.job_prev_wear_chassis = s.wear_chassis;
                 s.job_prev_wear_wheels = s.wear_wheels;
-                s.job_accum_wear_engine = s.wear_engine;
-                s.job_accum_wear_transmission = s.wear_transmission;
-                s.job_accum_wear_cabin = s.wear_cabin;
-                s.job_accum_wear_chassis = s.wear_chassis;
-                s.job_accum_wear_wheels = s.wear_wheels;
-                s.job_accum_vehicle_damage = std::max({
-                    s.wear_engine, s.wear_transmission, s.wear_cabin, s.wear_chassis, s.wear_wheels
-                });
+                s.job_accum_wear_engine = 0.0f;
+                s.job_accum_wear_transmission = 0.0f;
+                s.job_accum_wear_cabin = 0.0f;
+                s.job_accum_wear_chassis = 0.0f;
+                s.job_accum_wear_wheels = 0.0f;
+                s.job_accum_vehicle_damage = 0.0f;
                 s.job_accum_trailer_damage = 0.0f;
                 s.job_accum_cargo_damage = 0.0f;
 
@@ -2417,13 +2441,6 @@ SCSAPI_VOID OnTelemetryGameplayEvent(
             SCS_VALUE_TYPE_float);
         const float event_cargo_dmg = cdmg_attr ? cdmg_attr->value.value_float.value : 0.0f;
 
-        const auto* vdmg_attr = FindNamedAttr(
-            info->attributes,
-            SCS_TELEMETRY_GAMEPLAY_EVENT_ATTRIBUTE_vehicle_damage,
-            SCS_U32_NIL,
-            SCS_VALUE_TYPE_float);
-        const float event_vehicle_dmg = vdmg_attr ? std::clamp(vdmg_attr->value.value_float.value, 0.0f, 1.0f) : 0.0f;
-
         const auto* pax_sat_attr = FindNamedAttr(
             info->attributes,
             SCS_TELEMETRY_GAMEPLAY_EVENT_ATTRIBUTE_passenger_satisfaction,
@@ -2523,16 +2540,10 @@ SCSAPI_VOID OnTelemetryGameplayEvent(
                 }
             }
 
-            const float max_veh_wear = std::max({
-                s.wear_engine,
-                s.wear_transmission,
-                s.wear_cabin,
-                s.wear_chassis,
-                s.wear_wheels,
-                event_vehicle_dmg,
-                s.job_accum_vehicle_damage
-            });
-            const float max_trl_wear = (is_coach || is_car) ? 0.0f : std::max(s.wear_trailer, s.job_accum_trailer_damage);
+            // Use only cumulative incident damage recorded DURING this job across Truck, Coach, and ATS Road Trip Car
+            // (never raw pre-existing wear, natural tire wear, or absolute event vehicle wear).
+            const float max_veh_wear = s.job_accum_vehicle_damage;
+            const float max_trl_wear = (is_coach || is_car) ? 0.0f : s.job_accum_trailer_damage;
             const float max_crg_wear = is_coach ? 0.0f : std::max({s.cargo_damage, event_cargo_dmg, s.job_accum_cargo_damage});
             s.job_accum_vehicle_damage = max_veh_wear;
             s.job_accum_trailer_damage = max_trl_wear;

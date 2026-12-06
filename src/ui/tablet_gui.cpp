@@ -2456,15 +2456,8 @@ void TabletGui::RenderAppDispatch(const nismara::core::TelemetrySnapshot& snap) 
             RenderCompactProgressBar("Kerusakan Kargo (Akumulatif)", accum_cargo_dmg, dmg_str, WearFractionToColor(accum_cargo_dmg));
 
             ImGui::Spacing();
-            const float accum_veh_dmg = std::max({
-                snap.wear_engine,
-                snap.wear_transmission,
-                snap.wear_cabin,
-                snap.wear_chassis,
-                snap.wear_wheels,
-                snap.job_accum_vehicle_damage
-            });
-            const float accum_trl_dmg = std::max(snap.wear_trailer, snap.job_accum_trailer_damage);
+            const float accum_veh_dmg = snap.job_accum_vehicle_damage;
+            const float accum_trl_dmg = snap.job_accum_trailer_damage;
             ImGui::TextDisabled(
                 "Akumulasi: Truk %.1f%%  |  Trailer %.1f%%",
                 accum_veh_dmg * 100.0f,
@@ -3629,7 +3622,7 @@ void TabletGui::RenderAppSettings(
         ImGui::PopFont();
         ImGui::Separator();
         ImGui::Spacing();
-        ImGui::TextDisabled("Versi Plugin: v1.0.5-beta (x64 Release)");
+        ImGui::TextDisabled("Versi Plugin: v1.0.6-beta (x64 Release)");
         ImGui::TextDisabled("Engine: SCS Telemetry SDK v1.17");
         ImGui::TextDisabled("Graphics: DirectX 11 Hook (MinHook)");
     }

@@ -304,7 +304,7 @@ interface EventsApiResponse {
   };
 }
 
-const APP_VERSION = packageJson.version || "1.0.5-beta";
+const APP_VERSION = packageJson.version || "1.0.6-beta";
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<
