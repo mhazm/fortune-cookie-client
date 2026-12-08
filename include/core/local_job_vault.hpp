@@ -114,6 +114,17 @@ public:
     void UpdateServerJobId(const std::string& server_job_id, const std::string& driver_token);
 
     /**
+     * @brief Updates active vehicle metadata when the game swaps vehicles right after job start
+     *        (e.g. Quick Job truck assignment or HaulMP courier van swap).
+     */
+    void UpdateActiveVehicle(
+        const std::string& brand,
+        const std::string& model,
+        const std::string& in_game_id,
+        const std::string& fleet_number,
+        const std::string& driver_token);
+
+    /**
      * @brief Appends a monotonic checkpoint segment (`seq = 1..k`) to the HMAC hash chain
      *        and atomically persists `active_<game>.nsmjob` (~1 ms, 0 network calls).
      */

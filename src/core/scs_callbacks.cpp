@@ -289,6 +289,7 @@ void ApplyLocalVaultResumeToSnapshot(
     }
     s.job_resumed_driven_distance_km = static_cast<float>(r.driven_distance_km);
     s.job_session_start_odometer_km = s.odometer_km;
+    s.job_last_odometer_km = -1.0f; // Seed cleanly on first live odometer tick after resume
     s.job_driven_distance_km = s.job_resumed_driven_distance_km;
     s.last_checkpoint_driven_distance_km = s.job_resumed_driven_distance_km;
     s.job_fuel_consumed_liters = static_cast<float>(r.fuel_used_liters);
@@ -935,7 +936,10 @@ SCSAPI_VOID OnChannelOdometer(
         return;
     }
     const float odo = value->value_float.value;
-    nismara::core::TelemetryState::Instance().Write([odo](nismara::core::TelemetrySnapshot& s) {
+    float ignored_jump_delta = 0.0f;
+    float ignored_jump_from = 0.0f;
+
+    nismara::core::TelemetryState::Instance().Write([odo, &ignored_jump_delta, &ignored_jump_from](nismara::core::TelemetrySnapshot& s) {
         if (s.job_active || !s.active_job_db_id.empty()) {
             if (s.job_session_start_odometer_km <= 0.0f && odo > 0.0f) {
                 s.job_session_start_odometer_km = odo;
@@ -944,17 +948,41 @@ SCSAPI_VOID OnChannelOdometer(
                 s.job_start_odometer_km = odo;
             }
 
-            if (s.job_resumed_driven_distance_km > 0.0f) {
-                const float session_dist = (odo > s.job_session_start_odometer_km)
-                                               ? (odo - s.job_session_start_odometer_km)
-                                               : 0.0f;
-                s.job_driven_distance_km = s.job_resumed_driven_distance_km + session_dist;
-            } else if (s.job_start_odometer_km > 0.0f && odo > s.job_start_odometer_km) {
-                s.job_driven_distance_km = (odo - s.job_start_odometer_km);
+            // Safe delta-per-tick accumulation (immune to Quick Job / HaulMP Courier Van vehicle swaps
+            // where the rented vehicle has a totally different odometer than the player's previous truck).
+            if (s.job_last_odometer_km < 0.0f) {
+                if (odo > 0.0f) {
+                    s.job_last_odometer_km = odo;
+                }
+            } else if (odo > s.job_last_odometer_km) {
+                const float delta = odo - s.job_last_odometer_km;
+                // A single telemetry tick (~60Hz) cannot legitimately move >= 5 km;
+                // anything >= 5 km is a vehicle swap or save/teleport jump and must re-baseline.
+                if (delta < 5.0f) {
+                    s.job_driven_distance_km += delta;
+                } else {
+                    ignored_jump_delta = delta;
+                    ignored_jump_from = s.job_last_odometer_km;
+                }
+                s.job_last_odometer_km = odo;
+            } else if (odo < s.job_last_odometer_km) {
+                // Odometer dropped (swapped to a newer/lower-mileage vehicle) -> re-baseline immediately
+                s.job_last_odometer_km = odo;
             }
+        } else {
+            s.job_last_odometer_km = -1.0f;
         }
         s.odometer_km = odo;
     });
+
+    if (ignored_jump_delta >= 5.0f) {
+        nismara::core::Logger::Instance().Warn(
+            "ODOMETER",
+            "Ignored sudden odometer jump during job (" +
+                std::to_string(static_cast<int>(std::round(ignored_jump_from))) + " -> " +
+                std::to_string(static_cast<int>(std::round(odo))) + " km, delta=" +
+                std::to_string(static_cast<int>(std::round(ignored_jump_delta))) + " km)");
+    }
 }
 
 SCSAPI_VOID OnChannelParkingBrake(
@@ -1743,29 +1771,88 @@ SCSAPI_VOID OnTelemetryConfiguration(
             }
         }
 
+        // Some custom multiplayer mods (e.g. HaulMP Vans) leave `truck.brand` empty.
+        // Derive a clean human-readable brand so receipts and RPC never show "Unknown Large".
+        std::string effective_brand = brand;
+        if (effective_brand.empty()) {
+            if (canonical_in_game_id.rfind("vehicle.hmpvans.", 0) == 0 ||
+                brand_id == "hmpvans" ||
+                model_id.find("hmpvans") != std::string::npos) {
+                effective_brand = "HaulMP Van";
+            } else if (!brand_id.empty()) {
+                effective_brand = brand_id;
+                bool cap_next = true;
+                for (char& ch : effective_brand) {
+                    if (ch == '_' || ch == '.' || ch == '-') {
+                        ch = ' ';
+                        cap_next = true;
+                    } else if (cap_next) {
+                        ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+                        cap_next = false;
+                    }
+                }
+            }
+        }
+
+        bool should_update_vault_vehicle = false;
         nismara::core::TelemetryState::Instance().Write([&](nismara::core::TelemetrySnapshot& s) {
+            const bool vehicle_changed = !s.truck_in_game_id.empty() &&
+                                         !canonical_in_game_id.empty() &&
+                                         (s.truck_in_game_id != canonical_in_game_id);
+            should_update_vault_vehicle =
+                s.job_active &&
+                (vehicle_changed || s.truck_brand != effective_brand || s.truck_name != name);
+
             s.truck_brand_id = brand_id;
             s.truck_model_id = model_id;
             s.truck_in_game_id = canonical_in_game_id;
-            s.truck_brand = brand;
+            s.truck_brand = effective_brand;
             s.truck_name = name;
             s.license_plate = plate;
             s.truck_wheel_count = wheels;
             s.fuel_capacity = fuel_cap;
             s.engine_rpm_limit = (rpm_lim > 100.0f) ? rpm_lim : 2500.0f;
+
+            // Reset odometer, fuel, and wear baselines on vehicle swap (e.g. Quick Job / HaulMP Courier Van)
+            // so the new vehicle's existing odometer/wear never leaks into active job distance or crash damage.
+            if (vehicle_changed) {
+                s.job_last_odometer_km = -1.0f;
+                s.job_last_fuel_liters = 0.0f;
+                s.job_prev_wear_engine = -1.0f;
+                s.job_prev_wear_transmission = -1.0f;
+                s.job_prev_wear_cabin = -1.0f;
+                s.job_prev_wear_chassis = -1.0f;
+                s.job_prev_wear_wheels = -1.0f;
+                g_has_pos_baseline = false;
+            }
         });
 
         nismara::core::TelemetryState::Instance().MatchActiveFleet();
 
         const auto acc_check = nismara::core::TelemetryState::Instance().GetDriverAccount();
-        if (acc_check.fleets.empty() && !nismara::core::ConfigManager::Instance().GetConfig().driver_token.empty()) {
+        const auto cfg_check = nismara::core::ConfigManager::Instance().GetConfig();
+        if (should_update_vault_vehicle && nismara::core::LocalJobVault::Instance().HasActiveJob()) {
+            std::string matched_fleet_num;
+            if (acc_check.active_fleet_index >= 0 &&
+                acc_check.active_fleet_index < static_cast<int>(acc_check.fleets.size())) {
+                matched_fleet_num = acc_check.fleets[acc_check.active_fleet_index].fleet_number;
+            }
+            nismara::core::LocalJobVault::Instance().UpdateActiveVehicle(
+                effective_brand,
+                name,
+                canonical_in_game_id,
+                matched_fleet_num,
+                cfg_check.driver_token);
+        }
+
+        if (acc_check.fleets.empty() && !cfg_check.driver_token.empty()) {
             nismara::core::ApiClient::Instance().SyncAccountAsync();
         }
 
         LogToGame(
             SCS_LOG_TYPE_message,
             "[NismaraTracker] Truck config loaded: %s %s (in_game_id=%s)",
-            brand.c_str(),
+            effective_brand.c_str(),
             name.c_str(),
             canonical_in_game_id.c_str());
     } else if (std::strcmp(info->id, SCS_TELEMETRY_CONFIG_job) == 0 ||
@@ -1820,15 +1907,16 @@ SCSAPI_VOID OnTelemetryConfiguration(
         }
 
         nismara::core::TelemetryState::Instance().Write([&](nismara::core::TelemetrySnapshot& s) {
+            const std::string expected_cat = is_car_job ? "car" : "truck";
             const bool is_new_contract =
                 !s.job_active ||
-                s.job_category == "coach" ||
+                s.job_category != expected_cat ||
                 s.cargo_id != cargo_id ||
                 s.origin_city != src_city ||
                 s.destination_city != dst_city;
 
             s.job_active = true;
-            s.job_category = is_car_job ? "car" : "truck";
+            s.job_category = expected_cat;
             s.coach_route_fingerprint.clear();
             s.coach_stops.clear();
             s.coach_stages_count = 0;
@@ -1852,6 +1940,10 @@ SCSAPI_VOID OnTelemetryConfiguration(
                 g_has_pos_baseline = false;
                 ResetPendingCollision();
                 s.job_start_odometer_km = s.odometer_km;
+                s.job_session_start_odometer_km = s.odometer_km;
+                s.job_last_odometer_km = (s.odometer_km > 0.0f) ? s.odometer_km : -1.0f;
+                s.job_resumed_driven_distance_km = 0.0f;
+                s.job_driven_distance_km = 0.0f;
                 s.job_start_timestamp_sec = static_cast<int64_t>(std::time(nullptr));
                 s.job_last_fuel_liters = s.fuel_current;
                 s.job_fuel_consumed_liters = 0.0f;
@@ -2135,6 +2227,10 @@ SCSAPI_VOID OnTelemetryConfiguration(
                 s.coach_has_satisfaction_sample = false;
 
                 s.job_start_odometer_km = s.odometer_km;
+                s.job_session_start_odometer_km = s.odometer_km;
+                s.job_last_odometer_km = (s.odometer_km > 0.0f) ? s.odometer_km : -1.0f;
+                s.job_resumed_driven_distance_km = 0.0f;
+                s.job_driven_distance_km = 0.0f;
                 s.job_start_timestamp_sec = static_cast<int64_t>(std::time(nullptr));
                 s.job_last_fuel_liters = s.fuel_current;
                 s.job_fuel_consumed_liters = 0.0f;
@@ -2589,6 +2685,7 @@ SCSAPI_VOID OnTelemetryGameplayEvent(
             s.route_has_initial_point = false;
             s.job_resumed_driven_distance_km = 0.0f;
             s.job_session_start_odometer_km = 0.0f;
+            s.job_last_odometer_km = -1.0f;
             s.job_driven_distance_km = 0.0f;
             s.last_checkpoint_driven_distance_km = 0.0f;
             s.checkpoint_status = "None";
@@ -2669,6 +2766,7 @@ SCSAPI_VOID OnTelemetryGameplayEvent(
             s.route_has_initial_point = false;
             s.job_resumed_driven_distance_km = 0.0f;
             s.job_session_start_odometer_km = 0.0f;
+            s.job_last_odometer_km = -1.0f;
             s.job_driven_distance_km = 0.0f;
             s.last_checkpoint_driven_distance_km = 0.0f;
             s.checkpoint_status = "None";

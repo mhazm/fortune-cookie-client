@@ -231,13 +231,19 @@ std::vector<RoutePoint> DeserializeRoutePoints(const json& arr) {
     return out;
 }
 
-std::string NormalizeMarketTypeForVault(const std::string& raw, bool is_coach) {
+std::string NormalizeMarketTypeForVault(const std::string& raw, bool is_coach, bool is_car) {
     if (is_coach) {
         if (raw == "bus_quick_job") return "Bus Quick Job";
         if (raw == "bus_tourist_job") return "Bus Tourist Job";
         if (raw == "bus_company_job") return "Bus Company Job";
         if (!raw.empty()) return raw;
         return "Bus Company Job";
+    }
+    if (is_car) {
+        if (raw == "car_quick_job") return "Car Quick Job";
+        if (raw == "dispatch_job") return "Dispatch Job";
+        if (!raw.empty()) return raw;
+        return "Car Quick Job";
     }
     if (raw == "cargo_market") return "Cargo Market";
     if (raw == "quick_job") return "Quick Job";
@@ -539,12 +545,13 @@ bool LocalJobVault::TryResumeActiveJob(
             return false;
         }
 
-        const std::string stored_cat = SafeJsonStr(doc, "jobCategory", "truck");
-        const bool snap_is_coach = (snap.job_category == "coach");
-        const bool stored_is_coach = (stored_cat == "coach");
-        if (snap_is_coach != stored_is_coach) {
+        const std::string stored_cat_raw = SafeJsonStr(doc, "jobCategory", "truck");
+        const std::string stored_cat = (stored_cat_raw == "coach" || stored_cat_raw == "car") ? stored_cat_raw : "truck";
+        const std::string snap_cat = (snap.job_category == "coach" || snap.job_category == "car") ? snap.job_category : "truck";
+        if (snap_cat != stored_cat) {
             return false;
         }
+        const bool snap_is_coach = (snap_cat == "coach");
 
         bool matched = false;
         if (snap_is_coach) {
@@ -723,14 +730,15 @@ std::string LocalJobVault::BeginJob(
     std::lock_guard<std::mutex> lock(mutex_);
 
     const bool is_coach = (snap.job_category == "coach");
+    const bool is_car = (snap.job_category == "car");
     ActiveState next{};
     next.active = true;
     next.client_job_uuid = security::GenerateUuidV4();
     next.server_job_id = snap.active_job_db_id;
     next.game_id = NormalizeGameIdStr(snap.game_id);
     next.game_mode = game_mode.empty() ? "sp" : game_mode;
-    next.market_type = NormalizeMarketTypeForVault(snap.job_market, is_coach);
-    next.job_category = is_coach ? "coach" : "truck";
+    next.market_type = NormalizeMarketTypeForVault(snap.job_market, is_coach, is_car);
+    next.job_category = is_coach ? "coach" : (is_car ? "car" : "truck");
     next.coach_route_fingerprint = snap.coach_route_fingerprint;
     next.source_city = snap.origin_city;
     next.destination_city = snap.destination_city;
@@ -738,7 +746,7 @@ std::string LocalJobVault::BeginJob(
     next.destination_company = snap.destination_company;
     next.cargo_id = is_coach ? "Passengers" : snap.cargo_id;
     next.cargo_name = is_coach ? "Passengers" : snap.cargo_name;
-    next.cargo_mass_tons = is_coach ? 0.0f : (snap.cargo_mass_kg / 1000.0f);
+    next.cargo_mass_tons = (is_coach || is_car) ? 0.0f : (snap.cargo_mass_kg / 1000.0f);
     next.planned_distance_km = snap.planned_distance_km;
     next.vehicle_brand = snap.truck_brand;
     next.vehicle_model = snap.truck_name;
@@ -794,6 +802,39 @@ void LocalJobVault::UpdateServerJobId(const std::string& server_job_id, const st
     if (!driver_token.empty()) {
         PersistActiveStateLocked(snap, driver_token);
     }
+}
+
+void LocalJobVault::UpdateActiveVehicle(
+    const std::string& brand,
+    const std::string& model,
+    const std::string& in_game_id,
+    const std::string& fleet_number,
+    const std::string& driver_token) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!active_.active) return;
+
+    const bool changed =
+        (active_.vehicle_brand != brand) ||
+        (active_.vehicle_model != model) ||
+        (active_.vehicle_in_game_id != in_game_id) ||
+        (active_.fleet_number != fleet_number);
+    if (!changed) return;
+
+    active_.vehicle_brand = brand;
+    active_.vehicle_model = model;
+    active_.vehicle_in_game_id = in_game_id;
+    active_.fleet_number = fleet_number;
+
+    const auto snap = TelemetryState::Instance().GetSnapshot();
+    if (!driver_token.empty()) {
+        PersistActiveStateLocked(snap, driver_token);
+    }
+
+    Logger::Instance().Info(
+        "VAULT",
+        "Updated active job vehicle: " +
+            (brand.empty() ? std::string("(no-brand)") : brand) + " " + model +
+            " (" + in_game_id + ", fleet=" + (fleet_number.empty() ? std::string("SEWA") : fleet_number) + ")");
 }
 
 bool LocalJobVault::AppendCheckpoint(

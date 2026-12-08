@@ -393,6 +393,7 @@ struct TelemetrySnapshot {
     // Checkpoint & Multi-Session Trip Progress
     float job_resumed_driven_distance_km{0.0f};
     float job_session_start_odometer_km{0.0f};
+    float job_last_odometer_km{-1.0f}; // Previous odometer tick for safe delta accumulation across truck swaps
     float job_driven_distance_km{0.0f};
     float last_checkpoint_driven_distance_km{0.0f};
     float last_checkpoint_time_sec{0.0f};
