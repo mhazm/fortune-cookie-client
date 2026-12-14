@@ -254,11 +254,16 @@ jobs:
           sudo apt-get install -y \
             libwebkit2gtk-4.1-dev \
             build-essential \
+            pkg-config \
+            cmake \
             curl \
             wget \
             file \
             libxdo-dev \
             libssl-dev \
+            libasound2-dev \
+            libopus-dev \
+            libdbus-1-dev \
             libayatana-appindicator3-dev \
             librsvg2-dev
 
