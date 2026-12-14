@@ -2659,19 +2659,22 @@ checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
 name = "nismara-companion"
-version = "1.0.9-beta"
+version = "1.0.10-beta"
 dependencies = [
  "aes 0.8.4",
  "bytes",
  "cbc",
  "cpal",
  "flate2",
+ "minisign-verify",
  "mumble-client-protocol",
  "opus",
  "rcgen",
  "rfd",
+ "semver",
  "serde",
  "serde_json",
+ "tar",
  "tauri",
  "tauri-build",
  "tauri-plugin-opener",

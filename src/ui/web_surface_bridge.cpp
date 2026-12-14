@@ -337,17 +337,27 @@ bool WebSurfaceBridge::Initialize() {
             return false;
         }
 
-        // 2. Explicitly configure DLL search paths and preload Ultralight runtime DLLs
-        SetDllDirectoryW(runtime_dir.c_str());
-        AddDllDirectory(runtime_dir.c_str());
-        HMODULE h_core = LoadLibraryW(core_dll.c_str());
-        const DWORD err_core = h_core ? 0 : GetLastError();
-        HMODULE h_web = LoadLibraryW(web_dll.c_str());
-        const DWORD err_web = h_web ? 0 : GetLastError();
-        HMODULE h_app = LoadLibraryW(app_dll.c_str());
-        const DWORD err_app = h_app ? 0 : GetLastError();
-        HMODULE h_ul = LoadLibraryW(ul_dll.c_str());
-        const DWORD err_ul = h_ul ? 0 : GetLastError();
+        // 2. Preload Ultralight runtime DLLs using isolated per-load search flags so we NEVER
+        //    overwrite the process-wide SetDllDirectoryW (which can break SnowyMoon/ReShade/DLSS DLL loading).
+        const DLL_DIRECTORY_COOKIE dll_cookie = AddDllDirectory(runtime_dir.c_str());
+        constexpr DWORD kLoadFlags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS;
+        auto load_ultralight_dll = [kLoadFlags](const std::filesystem::path& p, DWORD& out_err) -> HMODULE {
+            HMODULE mod = LoadLibraryExW(p.c_str(), nullptr, kLoadFlags);
+            if (!mod) {
+                mod = LoadLibraryW(p.c_str());
+            }
+            out_err = mod ? 0 : GetLastError();
+            return mod;
+        };
+
+        DWORD err_core = 0, err_web = 0, err_app = 0, err_ul = 0;
+        HMODULE h_core = load_ultralight_dll(core_dll, err_core);
+        HMODULE h_web = load_ultralight_dll(web_dll, err_web);
+        HMODULE h_app = load_ultralight_dll(app_dll, err_app);
+        HMODULE h_ul = load_ultralight_dll(ul_dll, err_ul);
+        if (dll_cookie != nullptr) {
+            RemoveDllDirectory(dll_cookie);
+        }
 
         if (!h_core || !h_web || !h_app || !h_ul) {
             OutputDebugStringA("[WebSurfaceBridge] Failed to load one or more Ultralight runtime DLLs, safely falling back to native ImGui Phone OS\n");

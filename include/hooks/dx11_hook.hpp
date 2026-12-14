@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <d3d11.h>
 #include <dxgi.h>
+#include <dxgi1_2.h>
 #ifndef DIRECTINPUT_VERSION
 #define DIRECTINPUT_VERSION 0x0800
 #endif
@@ -13,7 +14,9 @@
 namespace nismara::hooks {
 
 /**
- * @brief Manages DirectX 11 IDXGISwapChain::Present and ResizeBuffers hooking,
+ * @brief Manages DirectX 11 IDXGISwapChain::Present, IDXGISwapChain1::Present1,
+ *        and ResizeBuffers hooking (both legacy DISCARD and modern Flip-Model / proxy dxgi.dll
+ *        for SnowyMoon, ReShade, DXVK, and Hybrid iGPU/dGPU laptops),
  *        Win32 cursor lock interception (SetCursorPos / ClipCursor), and
  *        DirectInput8 mouse/keyboard interception via MinHook.
  */
@@ -22,6 +25,8 @@ public:
     static Dx11Hook& Instance();
 
     using PresentFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT);
+    using Present1Fn =
+        HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain1*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*);
     using ResizeBuffersFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT);
     using SetCursorPosFn = BOOL(WINAPI*)(int, int);
     using ClipCursorFn = BOOL(WINAPI*)(const RECT*);
@@ -60,11 +65,20 @@ public:
     ID3D11DeviceContext* GetContext() const noexcept { return context_; }
 
 private:
+    struct ExtractedSwapChainTargets {
+        void* present[2]{nullptr, nullptr};
+        size_t present_count{0};
+        void* present1[2]{nullptr, nullptr};
+        size_t present1_count{0};
+        void* resize_buffers[2]{nullptr, nullptr};
+        size_t resize_count{0};
+    };
+
     Dx11Hook() = default;
     ~Dx11Hook() = default;
 
     void WorkerThreadProc();
-    bool ExtractSwapChainVTable(void** out_present, void** out_resize_buffers);
+    bool ExtractSwapChainVTables(ExtractedSwapChainTargets& out_targets);
     bool ExtractDirectInputVTable(
         void** out_acquire,
         void** out_unacquire,
@@ -72,16 +86,37 @@ private:
         void** out_get_device_data);
 
     void InitializeImGui(IDXGISwapChain* swap_chain);
+    void ResetImGuiForNewDevice();
     void CreateRenderTarget(IDXGISwapChain* swap_chain);
     void CleanupRenderTarget();
+    void RenderOverlayForSwapChain(IDXGISwapChain* swap_chain, const char* source_name);
 
+    static bool IsRealGameSwapChain(IDXGISwapChain* swap_chain, DXGI_SWAP_CHAIN_DESC* out_desc);
     static bool IsMouseDevice(IDirectInputDevice8W* device);
     static void MarkNonMouseDevice(IDirectInputDevice8W* device);
     static bool IsKnownNonMouseDevice(IDirectInputDevice8W* device);
 
-    // DirectX 11 Detours
+    // DirectX 11 Detours (Primary + Secondary VTable slots for proxy dxgi.dll / Flip-Model)
     static HRESULT STDMETHODCALLTYPE HookedPresent(IDXGISwapChain* swap_chain, UINT sync_interval, UINT flags);
+    static HRESULT STDMETHODCALLTYPE HookedPresentAlt(IDXGISwapChain* swap_chain, UINT sync_interval, UINT flags);
+    static HRESULT STDMETHODCALLTYPE HookedPresent1(
+        IDXGISwapChain1* swap_chain,
+        UINT sync_interval,
+        UINT present_flags,
+        const DXGI_PRESENT_PARAMETERS* present_params);
+    static HRESULT STDMETHODCALLTYPE HookedPresent1Alt(
+        IDXGISwapChain1* swap_chain,
+        UINT sync_interval,
+        UINT present_flags,
+        const DXGI_PRESENT_PARAMETERS* present_params);
     static HRESULT STDMETHODCALLTYPE HookedResizeBuffers(
+        IDXGISwapChain* swap_chain,
+        UINT buffer_count,
+        UINT width,
+        UINT height,
+        DXGI_FORMAT new_format,
+        UINT swap_chain_flags);
+    static HRESULT STDMETHODCALLTYPE HookedResizeBuffersAlt(
         IDXGISwapChain* swap_chain,
         UINT buffer_count,
         UINT width,
@@ -104,7 +139,11 @@ private:
         DWORD dw_flags);
 
     PresentFn original_present_{nullptr};
+    PresentFn original_present_alt_{nullptr};
+    Present1Fn original_present1_{nullptr};
+    Present1Fn original_present1_alt_{nullptr};
     ResizeBuffersFn original_resize_buffers_{nullptr};
+    ResizeBuffersFn original_resize_buffers_alt_{nullptr};
     SetCursorPosFn original_set_cursor_pos_{nullptr};
     ClipCursorFn original_clip_cursor_{nullptr};
     DIAcquireFn original_di_acquire_{nullptr};
@@ -115,6 +154,7 @@ private:
     ID3D11Device* device_{nullptr};
     ID3D11DeviceContext* context_{nullptr};
     ID3D11RenderTargetView* main_rtv_{nullptr};
+    IDXGISwapChain* active_swap_chain_{nullptr};
     HWND game_hwnd_{nullptr};
     UINT bb_width_{0};
     UINT bb_height_{0};
@@ -127,6 +167,10 @@ private:
     POINT saved_overlay_cursor_pos_{-1, -1};
     bool last_frame_visible_{false};
     bool web_bridge_init_attempted_{false};
+    bool logged_first_present_{false};
+    bool logged_get_device_error_{false};
+    bool logged_rtv_error_{false};
+    std::atomic<uint64_t> present_calls_{0};
 
     std::thread worker_thread_{};
     std::atomic<bool> started_{false};

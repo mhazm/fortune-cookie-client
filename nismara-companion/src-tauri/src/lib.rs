@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 mod customization;
 mod hud_settings;
 mod job_sync;
+mod plugin_updater;
 mod radio;
 mod route_upload;
 mod security;
@@ -49,6 +50,7 @@ pub struct GameInfo {
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct SystemStatus {
     pub companion_version: String,
+    pub plugin_version: String,
     pub os_platform: String,
     pub steam_installed: bool,
     pub steam_path: String,
@@ -827,6 +829,7 @@ fn sync_bundled_runtime_to_local_appdata() {
                     }
 
                     // 3. Sync NismaraTracker.dll to %LOCALAPPDATA%\Nismara Companion\resources\
+                    //    ONLY if missing or bundled version is newer (never downgrade a hot-updated plugin).
                     let dll_candidates = [
                         exe_dir.join("resources").join("NismaraTracker.dll"),
                         exe_dir.join("resources").join("resources").join("NismaraTracker.dll"),
@@ -837,17 +840,24 @@ fn sync_bundled_runtime_to_local_appdata() {
                         exe_dir.join("..").join("..").join("bin").join("NismaraTracker.dll"),
                     ];
                     let target_dll = target_res.join("NismaraTracker.dll");
-                    for cand in &dll_candidates {
-                        if cand.exists() && cand != &target_dll {
-                            let should_copy = match (fs::metadata(cand), fs::metadata(&target_dll)) {
-                                (Ok(s_meta), Ok(d_meta)) => s_meta.len() != d_meta.len(),
-                                (Ok(_), Err(_)) => true,
-                                _ => false,
-                            };
-                            if should_copy {
+                    let target_ver_path = target_res.join("plugin_version.txt");
+                    let local_ver = fs::read_to_string(&target_ver_path)
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    let bundled_ver = plugin_updater::get_bundled_plugin_version();
+                    let allow_overwrite = plugin_updater::should_overwrite_writable_from_bundled(
+                        &bundled_ver,
+                        local_ver.as_deref(),
+                        target_dll.exists(),
+                    );
+                    if allow_overwrite {
+                        for cand in &dll_candidates {
+                            if cand.exists() && cand != &target_dll {
                                 let _ = fs::copy(cand, &target_dll);
+                                let _ = fs::write(&target_ver_path, format!("{}\n", bundled_ver));
+                                break;
                             }
-                            break;
                         }
                     }
                 }
@@ -857,6 +867,11 @@ fn sync_bundled_runtime_to_local_appdata() {
 }
 
 fn find_bundled_plugin_source(binary_name: &str) -> Option<PathBuf> {
+    let writable_cand = plugin_updater::get_writable_resources_dir().join(binary_name);
+    if writable_cand.exists() {
+        return Some(writable_cand);
+    }
+
     if let Ok(exe_path) = std::env::current_exe() {
         if let Some(parent) = exe_path.parent() {
             let exe_candidates = [
@@ -1846,6 +1861,7 @@ async fn get_system_status(
 
         SystemStatus {
             companion_version: env!("CARGO_PKG_VERSION").to_string(),
+            plugin_version: plugin_updater::get_active_plugin_version(),
             os_platform: std::env::consts::OS.to_string(),
             steam_installed,
             steam_path: steam_path_str,
@@ -2006,6 +2022,32 @@ async fn auto_sync_plugins(
     })
     .await
     .map_err(|e| format!("Auto sync error: {}", e))?
+}
+
+#[tauri::command]
+async fn check_plugin_update() -> Result<plugin_updater::PluginUpdateCheck, String> {
+    tauri::async_runtime::spawn_blocking(plugin_updater::check_plugin_update_blocking)
+        .await
+        .map_err(|_| "Gagal memeriksa pembaruan pelacak.".to_string())?
+}
+
+#[tauri::command]
+async fn apply_plugin_update(
+    custom_ets2_path: Option<String>,
+    custom_ats_path: Option<String>,
+) -> Result<plugin_updater::PluginApplyResult, String> {
+    let (version, web_ui_updated) =
+        tauri::async_runtime::spawn_blocking(plugin_updater::apply_plugin_update_blocking)
+            .await
+            .map_err(|_| "Gagal memasang pembaruan pelacak.".to_string())??;
+
+    let sync_reports = auto_sync_plugins(custom_ets2_path, custom_ats_path).await?;
+    Ok(plugin_updater::PluginApplyResult {
+        updated: true,
+        version,
+        web_ui_updated,
+        sync_reports,
+    })
 }
 
 #[tauri::command]
@@ -2537,6 +2579,7 @@ pub fn run() {
             // this is the primary process (prevents duplicate instances from touching lockfiles/logs).
             cleanup_stale_up_directory();
             migrate_legacy_documents_storage();
+            plugin_updater::sync_bundled_resources_if_newer();
             log_startup_diagnostics();
 
             let gatekeeper_guard = create_companion_gatekeeper();
@@ -2670,6 +2713,8 @@ pub fn run() {
             get_system_status,
             install_plugin,
             auto_sync_plugins,
+            check_plugin_update,
+            apply_plugin_update,
             launch_game,
             launch_client,
             get_plugin_config,

@@ -163,10 +163,14 @@ fn bytes_to_hex_lower(bytes: &[u8]) -> String {
     out
 }
 
+pub fn sha256_bytes_hex_upper(bytes: &[u8]) -> String {
+    let digest = sha256_bytes(bytes);
+    bytes_to_hex_lower(&digest).to_uppercase()
+}
+
 pub fn sha256_file_hex_upper(path: &std::path::Path) -> Option<String> {
     let bytes = std::fs::read(path).ok()?;
-    let digest = sha256_bytes(&bytes);
-    Some(bytes_to_hex_lower(&digest).to_uppercase())
+    Some(sha256_bytes_hex_upper(&bytes))
 }
 
 fn base64_encode(input: &[u8]) -> String {

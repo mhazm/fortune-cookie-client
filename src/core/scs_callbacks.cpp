@@ -1652,19 +1652,23 @@ SCSAPI_VOID OnChannelWear(
         } else if (std::strcmp(name, SCS_TELEMETRY_TRUCK_CHANNEL_wear_transmission) == 0) {
             s.wear_transmission = wear;
             update_cumulative(wear, s.job_prev_wear_transmission, s.job_accum_wear_transmission, 0);
-        } else if (std::strcmp(name, SCS_TELEMETRY_TRAILER_CHANNEL_wear_chassis) == 0) {
+        } else if (std::strcmp(name, SCS_TELEMETRY_TRAILER_CHANNEL_wear_chassis) == 0 ||
+                   std::strcmp(name, "trailer.0.wear.chassis") == 0) {
             s.wear_trailer_chassis = wear;
             s.wear_trailer = std::max({s.wear_trailer_chassis, s.wear_trailer_body, s.wear_trailer_wheels});
             update_cumulative(wear, s.job_prev_wear_trailer_chassis, s.job_accum_wear_trailer_chassis, 1);
-        } else if (std::strcmp(name, SCS_TELEMETRY_TRAILER_CHANNEL_wear_body) == 0) {
+        } else if (std::strcmp(name, SCS_TELEMETRY_TRAILER_CHANNEL_wear_body) == 0 ||
+                   std::strcmp(name, "trailer.0.wear.body") == 0) {
             s.wear_trailer_body = wear;
             s.wear_trailer = std::max({s.wear_trailer_chassis, s.wear_trailer_body, s.wear_trailer_wheels});
             update_cumulative(wear, s.job_prev_wear_trailer_body, s.job_accum_wear_trailer_body, 1);
-        } else if (std::strcmp(name, SCS_TELEMETRY_TRAILER_CHANNEL_wear_wheels) == 0) {
+        } else if (std::strcmp(name, SCS_TELEMETRY_TRAILER_CHANNEL_wear_wheels) == 0 ||
+                   std::strcmp(name, "trailer.0.wear.wheels") == 0) {
             s.wear_trailer_wheels = wear;
             s.wear_trailer = std::max({s.wear_trailer_chassis, s.wear_trailer_body, s.wear_trailer_wheels});
             s.job_prev_wear_trailer_wheels = wear; // Trailer tire wear excluded from crash damage
         } else if (std::strcmp(name, SCS_TELEMETRY_TRAILER_CHANNEL_cargo_damage) == 0 ||
+                   std::strcmp(name, "trailer.0.cargo.damage") == 0 ||
                    std::strcmp(name, SCS_TELEMETRY_JOB_CHANNEL_cargo_damage) == 0) {
             s.cargo_damage = wear;
             update_cumulative(wear, s.job_prev_cargo_damage, s.job_accum_cargo_damage, 2);
@@ -1721,7 +1725,9 @@ SCSAPI_VOID OnChannelTrailerConnected(
 
     // If a Freight Market / External Contracts job (or resumed mid-trip save) was waiting
     // for the trailer to couple and cargo is loaded, activate job tracking now!
-    if (connected && newly_connected_outer) {
+    // Check whenever `connected == true` (not only on false->true transitions) so saves loaded
+    // with an already-coupled trailer immediately promote pending jobs on the first frame.
+    if (connected) {
         PendingJobContract ready_job{};
         {
             std::lock_guard<std::mutex> lock(g_pending_job_mutex);
@@ -2583,10 +2589,20 @@ SCSAPI_VOID OnTelemetryConfiguration(
             snap_now.origin_city == job.src_city &&
             snap_now.destination_city == job.dst_city;
 
+        // Check if this loaded contract matches an already-started Cloud Ongoing Job (Warnet / Multi-PC Continue)
+        // so mid-trip saves bypass the initial pickup trailer-couple gate immediately.
+        nismara::core::TelemetrySnapshot resume_probe = snap_now;
+        resume_probe.job_category = expected_cat;
+        resume_probe.cargo_id = job.cargo_id;
+        resume_probe.origin_city = job.src_city;
+        resume_probe.destination_city = job.dst_city;
+        const bool is_cloud_resumed_job =
+            TryMatchCloudOngoingJob(resume_probe, snap_now.cloud_ongoing_job);
+
         // Gate job tracking until cargo is loaded (Cargo/External Market) and trailer is coupled
         // (Freight/External Contracts), so driving to the pickup company does not record damage/miles.
-        // Quick Job, ATS Road Trip (car_job), and Coaches (bus_job) bypass this gate and start immediately.
-        if (!already_tracking_same && job.requires_trailer_couple) {
+        // Quick Job, ATS Road Trip (car_job), Coaches (bus_job), and Cloud-Resumed ongoing jobs bypass this gate.
+        if (!already_tracking_same && !is_cloud_resumed_job && job.requires_trailer_couple) {
             const bool waiting_cargo = !job.cargo_loaded;
             const bool waiting_trailer = !snap_now.trailer_connected;
             if (waiting_cargo || waiting_trailer) {
@@ -3535,19 +3551,30 @@ SCSAPI_RESULT scs_telemetry_init(const scs_u32_t version, const scs_telemetry_in
         // World space position & orientation (dplacement)
         version_params->register_for_channel(SCS_TELEMETRY_TRUCK_CHANNEL_world_placement, SCS_U32_NIL, SCS_VALUE_TYPE_dplacement, flags, OnChannelWorldPlacement, nullptr);
 
-        // Structural health / wear channels
-        version_params->register_for_channel(SCS_TELEMETRY_TRUCK_CHANNEL_wear_cabin, SCS_U32_NIL, SCS_VALUE_TYPE_float, flags, OnChannelWear, nullptr);
-        version_params->register_for_channel(SCS_TELEMETRY_TRUCK_CHANNEL_wear_chassis, SCS_U32_NIL, SCS_VALUE_TYPE_float, flags, OnChannelWear, nullptr);
-        version_params->register_for_channel(SCS_TELEMETRY_TRUCK_CHANNEL_wear_wheels, SCS_U32_NIL, SCS_VALUE_TYPE_float, flags, OnChannelWear, nullptr);
-        version_params->register_for_channel(SCS_TELEMETRY_TRUCK_CHANNEL_wear_engine, SCS_U32_NIL, SCS_VALUE_TYPE_float, flags, OnChannelWear, nullptr);
-        version_params->register_for_channel(SCS_TELEMETRY_TRUCK_CHANNEL_wear_transmission, SCS_U32_NIL, SCS_VALUE_TYPE_float, flags, OnChannelWear, nullptr);
+        // Structural health / wear & trailer connection channels:
+        // Use SCS_TELEMETRY_CHANNEL_FLAG_each_frame so:
+        //  1) Clean 0.0f trailers & cargo seed their baseline sentinel (-1.0f -> 0.0f) on frame 1
+        //     instead of swallowing the very first crash as "pre-existing wear".
+        //  2) Mid-trip saves loaded with an already-coupled trailer immediately report connected=true
+        //     on frame 1 without waiting for a false->true decouple/recouple transition.
+        const scs_u32_t each_frame_flags = SCS_TELEMETRY_CHANNEL_FLAG_each_frame;
+        version_params->register_for_channel(SCS_TELEMETRY_TRUCK_CHANNEL_wear_cabin, SCS_U32_NIL, SCS_VALUE_TYPE_float, each_frame_flags, OnChannelWear, nullptr);
+        version_params->register_for_channel(SCS_TELEMETRY_TRUCK_CHANNEL_wear_chassis, SCS_U32_NIL, SCS_VALUE_TYPE_float, each_frame_flags, OnChannelWear, nullptr);
+        version_params->register_for_channel(SCS_TELEMETRY_TRUCK_CHANNEL_wear_wheels, SCS_U32_NIL, SCS_VALUE_TYPE_float, each_frame_flags, OnChannelWear, nullptr);
+        version_params->register_for_channel(SCS_TELEMETRY_TRUCK_CHANNEL_wear_engine, SCS_U32_NIL, SCS_VALUE_TYPE_float, each_frame_flags, OnChannelWear, nullptr);
+        version_params->register_for_channel(SCS_TELEMETRY_TRUCK_CHANNEL_wear_transmission, SCS_U32_NIL, SCS_VALUE_TYPE_float, each_frame_flags, OnChannelWear, nullptr);
 
-        version_params->register_for_channel(SCS_TELEMETRY_TRAILER_CHANNEL_connected, SCS_U32_NIL, SCS_VALUE_TYPE_bool, flags, OnChannelTrailerConnected, nullptr);
-        version_params->register_for_channel(SCS_TELEMETRY_TRAILER_CHANNEL_wear_chassis, SCS_U32_NIL, SCS_VALUE_TYPE_float, flags, OnChannelWear, nullptr);
-        version_params->register_for_channel(SCS_TELEMETRY_TRAILER_CHANNEL_wear_body, SCS_U32_NIL, SCS_VALUE_TYPE_float, flags, OnChannelWear, nullptr);
-        version_params->register_for_channel(SCS_TELEMETRY_TRAILER_CHANNEL_wear_wheels, SCS_U32_NIL, SCS_VALUE_TYPE_float, flags, OnChannelWear, nullptr);
-        version_params->register_for_channel(SCS_TELEMETRY_TRAILER_CHANNEL_cargo_damage, SCS_U32_NIL, SCS_VALUE_TYPE_float, flags, OnChannelWear, nullptr);
-        version_params->register_for_channel(SCS_TELEMETRY_JOB_CHANNEL_cargo_damage, SCS_U32_NIL, SCS_VALUE_TYPE_float, flags, OnChannelWear, nullptr);
+        version_params->register_for_channel("trailer.0.connected", SCS_U32_NIL, SCS_VALUE_TYPE_bool, each_frame_flags, OnChannelTrailerConnected, nullptr);
+        version_params->register_for_channel(SCS_TELEMETRY_TRAILER_CHANNEL_connected, SCS_U32_NIL, SCS_VALUE_TYPE_bool, each_frame_flags, OnChannelTrailerConnected, nullptr);
+        version_params->register_for_channel("trailer.0.wear.chassis", SCS_U32_NIL, SCS_VALUE_TYPE_float, each_frame_flags, OnChannelWear, nullptr);
+        version_params->register_for_channel(SCS_TELEMETRY_TRAILER_CHANNEL_wear_chassis, SCS_U32_NIL, SCS_VALUE_TYPE_float, each_frame_flags, OnChannelWear, nullptr);
+        version_params->register_for_channel("trailer.0.wear.body", SCS_U32_NIL, SCS_VALUE_TYPE_float, each_frame_flags, OnChannelWear, nullptr);
+        version_params->register_for_channel(SCS_TELEMETRY_TRAILER_CHANNEL_wear_body, SCS_U32_NIL, SCS_VALUE_TYPE_float, each_frame_flags, OnChannelWear, nullptr);
+        version_params->register_for_channel("trailer.0.wear.wheels", SCS_U32_NIL, SCS_VALUE_TYPE_float, each_frame_flags, OnChannelWear, nullptr);
+        version_params->register_for_channel(SCS_TELEMETRY_TRAILER_CHANNEL_wear_wheels, SCS_U32_NIL, SCS_VALUE_TYPE_float, each_frame_flags, OnChannelWear, nullptr);
+        version_params->register_for_channel("trailer.0.cargo.damage", SCS_U32_NIL, SCS_VALUE_TYPE_float, each_frame_flags, OnChannelWear, nullptr);
+        version_params->register_for_channel(SCS_TELEMETRY_TRAILER_CHANNEL_cargo_damage, SCS_U32_NIL, SCS_VALUE_TYPE_float, each_frame_flags, OnChannelWear, nullptr);
+        version_params->register_for_channel(SCS_TELEMETRY_JOB_CHANNEL_cargo_damage, SCS_U32_NIL, SCS_VALUE_TYPE_float, each_frame_flags, OnChannelWear, nullptr);
 
         // Simulation time & navigation channels
         version_params->register_for_channel(SCS_TELEMETRY_CHANNEL_game_time, SCS_U32_NIL, SCS_VALUE_TYPE_u32, flags, OnChannelGameTime, nullptr);

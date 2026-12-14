@@ -1,0 +1,179 @@
+name: Release NismaraTracker Plugin & Phone UI (Fast R2 Hot-Update)
+
+on:
+  push:
+    tags:
+      - 'plugin-v*'
+  workflow_dispatch:
+    inputs:
+      plugin_version:
+        description: 'Plugin semver (kosongkan untuk memakai plugin-version.json, misal 1.0.11-beta)'
+        required: false
+        default: ''
+      min_companion_version:
+        description: 'Versi minimum Nismara Companion (kosongkan untuk memakai plugin-version.json)'
+        required: false
+        default: ''
+      release_notes:
+        description: 'Catatan pembaruan singkat yang tampil ke driver'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-plugin-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-publish-plugin:
+    name: Build & Publish NismaraTracker.dll + Phone UI (~2 min)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Resolve plugin version metadata
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VER: ${{ inputs.plugin_version }}
+          INPUT_MIN: ${{ inputs.min_companion_version }}
+          REF_NAME: ${{ github.ref_name }}
+        shell: pwsh
+        run: |
+          $cfg = if (Test-Path "plugin-version.json") {
+            Get-Content "plugin-version.json" -Raw | ConvertFrom-Json
+          } else {
+            [pscustomobject]@{ version = "1.0.10-beta"; minCompanionVersion = "1.0.10-beta" }
+          }
+
+          $ver = if ($env:EVENT_NAME -eq "workflow_dispatch" -and -not [string]::IsNullOrWhiteSpace($env:INPUT_VER)) {
+            $env:INPUT_VER.Trim()
+          } elseif ($env:EVENT_NAME -eq "push") {
+            $env:REF_NAME.Trim()
+          } else {
+            $cfg.version
+          }
+          $ver = $ver -replace '^plugin-v', '' -replace '^v', ''
+
+          $minComp = if ($env:EVENT_NAME -eq "workflow_dispatch" -and -not [string]::IsNullOrWhiteSpace($env:INPUT_MIN)) {
+            $env:INPUT_MIN.Trim() -replace '^v', ''
+          } else {
+            "$($cfg.minCompanionVersion)" -replace '^v', ''
+          }
+
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "min_companion=$minComp" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Building NismaraTracker Plugin v$ver (min Companion: $minComp)"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'npm'
+          cache-dependency-path: 'phone-ui/package-lock.json'
+
+      - name: Build Phone UI bundle & pack web-ui.tar.gz
+        working-directory: ./phone-ui
+        shell: pwsh
+        run: |
+          npm ci
+          npm run build
+          $outDir = Join-Path (Resolve-Path "..").Path "dist-plugin"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          $tarOut = Join-Path $outDir "web-ui.tar.gz"
+          tar -czf $tarOut -C dist .
+          Write-Host "Packed web-ui.tar.gz ($((Get-Item $tarOut).Length) bytes)"
+
+      - name: Build NismaraTracker.dll (Windows x64 Release)
+        shell: pwsh
+        run: |
+          cmake -B build -S . -DCMAKE_BUILD_TYPE=Release "-DNISMARA_PLUGIN_VERSION=${{ steps.meta.outputs.version }}"
+          cmake --build build --config Release
+
+          $builtDll = if (Test-Path "bin/Release/NismaraTracker.dll") {
+            "bin/Release/NismaraTracker.dll"
+          } elseif (Test-Path "bin/NismaraTracker.dll") {
+            "bin/NismaraTracker.dll"
+          } else {
+            $null
+          }
+          if (-not $builtDll) {
+            Write-Error "NismaraTracker.dll not found after CMake Release build!"
+            exit 1
+          }
+
+          New-Item -ItemType Directory -Force -Path "dist-plugin" | Out-Null
+          Copy-Item -Path $builtDll -Destination "dist-plugin/NismaraTracker.dll" -Force
+          Write-Host "Built NismaraTracker.dll ($((Get-Item 'dist-plugin/NismaraTracker.dll').Length) bytes)"
+
+      - name: Sign plugin artifacts (Ed25519 minisign via Tauri CLI)
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)) {
+            Write-Error "TAURI_SIGNING_PRIVATE_KEY secret is missing!"
+            exit 1
+          }
+          npx --yes @tauri-apps/cli@2 signer sign "dist-plugin/NismaraTracker.dll"
+          npx --yes @tauri-apps/cli@2 signer sign "dist-plugin/web-ui.tar.gz"
+          Get-ChildItem dist-plugin | Format-Table Name, Length
+
+      - name: Generate plugin/latest.json manifest
+        env:
+          RELEASE_NOTES: ${{ inputs.release_notes }}
+          R2_PUBLIC_BASE_URL: ${{ secrets.R2_PUBLIC_BASE_URL || vars.R2_PUBLIC_BASE_URL || 'https://releases.nismara.web.id' }}
+        shell: pwsh
+        run: |
+          node scripts/generate-plugin-manifest.mjs `
+            --version "${{ steps.meta.outputs.version }}" `
+            --min-companion "${{ steps.meta.outputs.min_companion }}" `
+            --dll "dist-plugin/NismaraTracker.dll" `
+            --dll-sig "dist-plugin/NismaraTracker.dll.sig" `
+            --webui "dist-plugin/web-ui.tar.gz" `
+            --webui-sig "dist-plugin/web-ui.tar.gz.sig" `
+            --base-url "$env:R2_PUBLIC_BASE_URL" `
+            --out "dist-plugin/latest.json" `
+            --notes "$env:RELEASE_NOTES"
+          Get-Content "dist-plugin/latest.json"
+
+      - name: Publish plugin artifacts & manifest to Cloudflare R2
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_PUBLIC_BASE_URL: ${{ secrets.R2_PUBLIC_BASE_URL || vars.R2_PUBLIC_BASE_URL || 'https://releases.nismara.web.id' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $endpoint = "https://$($env:R2_ACCOUNT_ID).r2.cloudflarestorage.com"
+          $cache = "public, max-age=300, must-revalidate"
+
+          aws s3 cp "dist-plugin/NismaraTracker.dll" "s3://$($env:R2_BUCKET)/plugin/NismaraTracker.dll" `
+            --endpoint-url $endpoint `
+            --cache-control $cache
+
+          aws s3 cp "dist-plugin/web-ui.tar.gz" "s3://$($env:R2_BUCKET)/plugin/web-ui.tar.gz" `
+            --endpoint-url $endpoint `
+            --cache-control $cache
+
+          # Also mirror latest/NismaraTracker.dll for direct download links
+          aws s3 cp "dist-plugin/NismaraTracker.dll" "s3://$($env:R2_BUCKET)/latest/NismaraTracker.dll" `
+            --endpoint-url $endpoint `
+            --cache-control $cache
+
+          # Publish uncached manifest LAST (atomic flip)
+          aws s3 cp "dist-plugin/latest.json" "s3://$($env:R2_BUCKET)/plugin/latest.json" `
+            --endpoint-url $endpoint `
+            --content-type "application/json" `
+            --cache-control "no-cache, max-age=0, must-revalidate"
+
+          Write-Host "Published NismaraTracker Plugin v${{ steps.meta.outputs.version }} to $($env:R2_PUBLIC_BASE_URL)/plugin/latest.json"

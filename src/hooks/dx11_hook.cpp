@@ -13,7 +13,9 @@
 #include "imgui_impl_win32.h"
 
 #include <chrono>
+#include <cstdio>
 #include <cstring>
+#include <string>
 
 namespace nismara::hooks {
 
@@ -86,6 +88,19 @@ inline HRESULT SafeCallPresent(
     }
 }
 
+inline HRESULT SafeCallPresent1(
+    Dx11Hook::Present1Fn fn,
+    IDXGISwapChain1* swap_chain,
+    UINT sync_interval,
+    UINT present_flags,
+    const DXGI_PRESENT_PARAMETERS* present_params) {
+    __try {
+        return fn(swap_chain, sync_interval, present_flags, present_params);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return S_OK;
+    }
+}
+
 inline HRESULT SafeCallResizeBuffers(
     Dx11Hook::ResizeBuffersFn fn,
     IDXGISwapChain* swap_chain,
@@ -100,6 +115,63 @@ inline HRESULT SafeCallResizeBuffers(
         return S_OK;
     }
 }
+
+inline void AddUniqueTarget(void* (&arr)[2], size_t& count, void* addr) {
+    if (addr == nullptr || count >= 2) {
+        return;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        if (arr[i] == addr) {
+            return;
+        }
+    }
+    arr[count++] = addr;
+}
+
+std::string WideToUtf8(const wchar_t* wstr) {
+    if (!wstr || !*wstr) return {};
+    const int len = WideCharToMultiByte(CP_UTF8, 0, wstr, -1, nullptr, 0, nullptr, nullptr);
+    if (len <= 1) return {};
+    std::string out(static_cast<size_t>(len - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, wstr, -1, out.data(), len, nullptr, nullptr);
+    return out;
+}
+
+std::string GetLoadedModulePathUtf8(const wchar_t* module_name) {
+    HMODULE mod = GetModuleHandleW(module_name);
+    if (!mod) {
+        return "not_loaded";
+    }
+    wchar_t buf[MAX_PATH] = {};
+    const DWORD n = GetModuleFileNameW(mod, buf, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) {
+        return "loaded";
+    }
+    return WideToUtf8(buf);
+}
+
+std::string FormatHrHex(HRESULT hr) {
+    char buf[24] = {};
+    std::snprintf(buf, sizeof(buf), "0x%08X", static_cast<unsigned int>(hr));
+    return std::string(buf);
+}
+
+DXGI_FORMAT ResolveTypelessRtvFormat(DXGI_FORMAT fmt) {
+    switch (fmt) {
+        case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+            return DXGI_FORMAT_R8G8B8A8_UNORM;
+        case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+            return DXGI_FORMAT_B8G8R8A8_UNORM;
+        case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+            return DXGI_FORMAT_R10G10B10A2_UNORM;
+        case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+            return DXGI_FORMAT_R16G16B16A16_FLOAT;
+        default:
+            return fmt;
+    }
+}
+
+thread_local bool g_in_present_hook = false;
 
 inline BOOL SafeCallSetCursorPos(Dx11Hook::SetCursorPosFn fn, int x, int y) {
     __try {
@@ -253,12 +325,11 @@ void Dx11Hook::WorkerThreadProc() {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
 
-        void* present_addr = nullptr;
-        void* resize_addr = nullptr;
+        ExtractedSwapChainTargets targets{};
 
-        // Retry extracting dummy swapchain up to 10 times if the game window/DX11 is still initializing
+        // Retry extracting dummy swapchains up to 10 times if the game window/DX11 is still initializing
         for (int attempt = 0; attempt < 10 && !stop_requested_.load(); ++attempt) {
-            if (ExtractSwapChainVTable(&present_addr, &resize_addr)) {
+            if (ExtractSwapChainVTables(targets) && (targets.present_count > 0 || targets.present1_count > 0)) {
                 break;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
@@ -267,7 +338,7 @@ void Dx11Hook::WorkerThreadProc() {
         if (stop_requested_.load()) {
             return;
         }
-        if (present_addr == nullptr) {
+        if (targets.present_count == 0 && targets.present1_count == 0) {
             core::Logger::Instance().Error("DX11", "Failed to extract IDXGISwapChain VTable after 10 attempts (overlay disabled)");
             return;
         }
@@ -278,22 +349,66 @@ void Dx11Hook::WorkerThreadProc() {
             return;
         }
 
-        // 1. Hook IDXGISwapChain::Present and IDXGISwapChain::ResizeBuffers
-        const MH_STATUS present_st = MH_CreateHook(
-                present_addr,
-                reinterpret_cast<LPVOID>(&Dx11Hook::HookedPresent),
-                reinterpret_cast<LPVOID*>(&original_present_));
-        if (present_st != MH_OK) {
-            core::Logger::Instance().Error("DX11", "MH_CreateHook(Present) failed (status=" + std::to_string(static_cast<int>(present_st)) + ")");
+        // 1. Hook IDXGISwapChain::Present (#8), IDXGISwapChain1::Present1 (#22), and ResizeBuffers (#13)
+        //    across both Flip-Model (loaded dxgi.dll / SnowyMoon / ReShade / DXVK) and legacy DISCARD swapchains.
+        size_t hooked_present = 0;
+        if (targets.present_count >= 1 && targets.present[0] != nullptr) {
+            if (MH_CreateHook(
+                    targets.present[0],
+                    reinterpret_cast<LPVOID>(&Dx11Hook::HookedPresent),
+                    reinterpret_cast<LPVOID*>(&original_present_)) == MH_OK) {
+                ++hooked_present;
+            }
+        }
+        if (targets.present_count >= 2 && targets.present[1] != nullptr) {
+            if (MH_CreateHook(
+                    targets.present[1],
+                    reinterpret_cast<LPVOID>(&Dx11Hook::HookedPresentAlt),
+                    reinterpret_cast<LPVOID*>(&original_present_alt_)) == MH_OK) {
+                ++hooked_present;
+            }
+        }
+
+        size_t hooked_present1 = 0;
+        if (targets.present1_count >= 1 && targets.present1[0] != nullptr) {
+            if (MH_CreateHook(
+                    targets.present1[0],
+                    reinterpret_cast<LPVOID>(&Dx11Hook::HookedPresent1),
+                    reinterpret_cast<LPVOID*>(&original_present1_)) == MH_OK) {
+                ++hooked_present1;
+            }
+        }
+        if (targets.present1_count >= 2 && targets.present1[1] != nullptr) {
+            if (MH_CreateHook(
+                    targets.present1[1],
+                    reinterpret_cast<LPVOID>(&Dx11Hook::HookedPresent1Alt),
+                    reinterpret_cast<LPVOID*>(&original_present1_alt_)) == MH_OK) {
+                ++hooked_present1;
+            }
+        }
+
+        if (hooked_present == 0 && hooked_present1 == 0) {
+            core::Logger::Instance().Error("DX11", "MH_CreateHook failed for all Present/Present1 targets");
             MH_Uninitialize();
             return;
         }
 
-        if (resize_addr != nullptr) {
-            MH_CreateHook(
-                resize_addr,
-                reinterpret_cast<LPVOID>(&Dx11Hook::HookedResizeBuffers),
-                reinterpret_cast<LPVOID*>(&original_resize_buffers_));
+        size_t hooked_resize = 0;
+        if (targets.resize_count >= 1 && targets.resize_buffers[0] != nullptr) {
+            if (MH_CreateHook(
+                    targets.resize_buffers[0],
+                    reinterpret_cast<LPVOID>(&Dx11Hook::HookedResizeBuffers),
+                    reinterpret_cast<LPVOID*>(&original_resize_buffers_)) == MH_OK) {
+                ++hooked_resize;
+            }
+        }
+        if (targets.resize_count >= 2 && targets.resize_buffers[1] != nullptr) {
+            if (MH_CreateHook(
+                    targets.resize_buffers[1],
+                    reinterpret_cast<LPVOID>(&Dx11Hook::HookedResizeBuffersAlt),
+                    reinterpret_cast<LPVOID*>(&original_resize_buffers_alt_)) == MH_OK) {
+                ++hooked_resize;
+            }
         }
 
         // 2. Hook user32.dll!SetCursorPos and user32.dll!ClipCursor so ETS2/ATS cannot
@@ -353,9 +468,31 @@ void Dx11Hook::WorkerThreadProc() {
             hook_installed_.store(true);
             core::Logger::Instance().Info(
                 "DX11",
-                std::string("Overlay hooks installed (Present=ok, ResizeBuffers=") +
-                    (resize_addr != nullptr ? "ok" : "none") +
-                    ", DirectInput8=" + (dinput_hooked ? "ok" : "skipped") + ")");
+                "Overlay hooks installed (Present=" + std::to_string(hooked_present) +
+                    ", Present1=" + std::to_string(hooked_present1) +
+                    ", ResizeBuffers=" + std::to_string(hooked_resize) +
+                    ", DirectInput8=" + (dinput_hooked ? "ok" : "skipped") +
+                    ", dxgi=" + GetLoadedModulePathUtf8(L"dxgi.dll") +
+                    ", d3d11=" + GetLoadedModulePathUtf8(L"d3d11.dll") + ")");
+
+            // Diagnostic watchdog: wait 15s and warn once if zero Present/Present1 frames arrive
+            // (immediately reveals OpenGL/Vulkan/DX12 or proxy wrapper conflicts in user logs).
+            for (int i = 0; i < 75 && !stop_requested_.load(); ++i) {
+                if (present_calls_.load() > 0) {
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            }
+            if (!stop_requested_.load() && present_calls_.load() == 0) {
+                core::Logger::Instance().Warn(
+                    "DX11",
+                    "No DX11 Present/Present1 frames received after 15s (dxgi=" +
+                        GetLoadedModulePathUtf8(L"dxgi.dll") +
+                        ", d3d11=" + GetLoadedModulePathUtf8(L"d3d11.dll") +
+                        ", d3d12=" + GetLoadedModulePathUtf8(L"d3d12.dll") +
+                        ", opengl32=" + GetLoadedModulePathUtf8(L"opengl32.dll") +
+                        ", vulkan=" + GetLoadedModulePathUtf8(L"vulkan-1.dll") + ")");
+            }
         } else {
             core::Logger::Instance().Error("DX11", "MH_EnableHook failed (status=" + std::to_string(static_cast<int>(enable_st)) + ")");
             MH_Uninitialize();
@@ -368,7 +505,7 @@ void Dx11Hook::WorkerThreadProc() {
     }
 }
 
-bool Dx11Hook::ExtractSwapChainVTable(void** out_present, void** out_resize_buffers) {
+bool Dx11Hook::ExtractSwapChainVTables(ExtractedSwapChainTargets& out_targets) {
     WNDCLASSEXW wc = {};
     wc.cbSize = sizeof(WNDCLASSEXW);
     wc.style = CS_HREDRAW | CS_VREDRAW;
@@ -394,44 +531,123 @@ bool Dx11Hook::ExtractSwapChainVTable(void** out_present, void** out_resize_buff
         return false;
     }
 
-    DXGI_SWAP_CHAIN_DESC sd = {};
-    sd.BufferCount = 1;
-    sd.BufferDesc.Width = 2;
-    sd.BufferDesc.Height = 2;
-    sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    sd.BufferDesc.RefreshRate.Numerator = 60;
-    sd.BufferDesc.RefreshRate.Denominator = 1;
-    sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    sd.OutputWindow = dummy_hwnd;
-    sd.SampleDesc.Count = 1;
-    sd.SampleDesc.Quality = 0;
-    sd.Windowed = TRUE;
-    sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
-
-    IDXGISwapChain* dummy_swap_chain = nullptr;
-    ID3D11Device* dummy_device = nullptr;
-    ID3D11DeviceContext* dummy_context = nullptr;
-    D3D_FEATURE_LEVEL feature_level = D3D_FEATURE_LEVEL_11_0;
     const D3D_FEATURE_LEVEL feature_levels[] = {D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1};
 
-    HRESULT hr = D3D11CreateDeviceAndSwapChain(
-        nullptr,
-        D3D_DRIVER_TYPE_HARDWARE,
-        nullptr,
-        0,
-        feature_levels,
-        2,
-        D3D11_SDK_VERSION,
-        &sd,
-        &dummy_swap_chain,
-        &dummy_device,
-        &feature_level,
-        &dummy_context);
-
-    if (FAILED(hr)) {
-        hr = D3D11CreateDeviceAndSwapChain(
+    // Pass A: Modern Flip-Model swapchain via the currently loaded dxgi.dll (CreateDXGIFactory1 ->
+    // IDXGIFactory2::CreateSwapChainForHwnd). This captures proxy dxgi.dll VTables (SnowyMoon,
+    // ReShade, DXVK) as well as Windows 11 Flip-Model Present (#8) and Present1 (#22).
+    {
+        ID3D11Device* flip_device = nullptr;
+        ID3D11DeviceContext* flip_context = nullptr;
+        D3D_FEATURE_LEVEL flip_fl = D3D_FEATURE_LEVEL_11_0;
+        HRESULT hr_dev = D3D11CreateDevice(
             nullptr,
-            D3D_DRIVER_TYPE_WARP,
+            D3D_DRIVER_TYPE_HARDWARE,
+            nullptr,
+            0,
+            feature_levels,
+            2,
+            D3D11_SDK_VERSION,
+            &flip_device,
+            &flip_fl,
+            &flip_context);
+        if (FAILED(hr_dev)) {
+            hr_dev = D3D11CreateDevice(
+                nullptr,
+                D3D_DRIVER_TYPE_WARP,
+                nullptr,
+                0,
+                feature_levels,
+                2,
+                D3D11_SDK_VERSION,
+                &flip_device,
+                &flip_fl,
+                &flip_context);
+        }
+
+        if (SUCCEEDED(hr_dev) && flip_device != nullptr) {
+            using CreateDXGIFactory1Fn = HRESULT(WINAPI*)(REFIID, void**);
+            HMODULE dxgi_mod = GetModuleHandleW(L"dxgi.dll");
+            if (!dxgi_mod) {
+                dxgi_mod = LoadLibraryW(L"dxgi.dll");
+            }
+            auto create_factory1 = dxgi_mod
+                ? reinterpret_cast<CreateDXGIFactory1Fn>(GetProcAddress(dxgi_mod, "CreateDXGIFactory1"))
+                : nullptr;
+
+            IDXGIFactory2* factory2 = nullptr;
+            if (create_factory1 &&
+                SUCCEEDED(create_factory1(__uuidof(IDXGIFactory2), reinterpret_cast<void**>(&factory2))) &&
+                factory2 != nullptr) {
+                DXGI_SWAP_CHAIN_DESC1 scd1 = {};
+                scd1.Width = 2;
+                scd1.Height = 2;
+                scd1.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                scd1.SampleDesc.Count = 1;
+                scd1.SampleDesc.Quality = 0;
+                scd1.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+                scd1.BufferCount = 2;
+                scd1.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+                scd1.Scaling = DXGI_SCALING_STRETCH;
+                scd1.AlphaMode = DXGI_ALPHA_MODE_UNSPECIFIED;
+
+                IDXGISwapChain1* flip_sc = nullptr;
+                HRESULT hr_sc = factory2->CreateSwapChainForHwnd(
+                    flip_device,
+                    dummy_hwnd,
+                    &scd1,
+                    nullptr,
+                    nullptr,
+                    &flip_sc);
+                if (FAILED(hr_sc)) {
+                    scd1.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+                    hr_sc = factory2->CreateSwapChainForHwnd(
+                        flip_device,
+                        dummy_hwnd,
+                        &scd1,
+                        nullptr,
+                        nullptr,
+                        &flip_sc);
+                }
+                if (SUCCEEDED(hr_sc) && flip_sc != nullptr) {
+                    void** vtable = *reinterpret_cast<void***>(flip_sc);
+                    AddUniqueTarget(out_targets.present, out_targets.present_count, vtable[8]);
+                    AddUniqueTarget(out_targets.resize_buffers, out_targets.resize_count, vtable[13]);
+                    AddUniqueTarget(out_targets.present1, out_targets.present1_count, vtable[22]);
+                    flip_sc->Release();
+                }
+                factory2->Release();
+            }
+            if (flip_context) flip_context->Release();
+            flip_device->Release();
+        }
+    }
+
+    // Pass B: Classic D3D11CreateDeviceAndSwapChain (DXGI_SWAP_EFFECT_DISCARD) for legacy BitBlt
+    // swapchains and fallback when CreateSwapChainForHwnd uses a different VTable than DISCARD.
+    {
+        DXGI_SWAP_CHAIN_DESC sd = {};
+        sd.BufferCount = 1;
+        sd.BufferDesc.Width = 2;
+        sd.BufferDesc.Height = 2;
+        sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        sd.BufferDesc.RefreshRate.Numerator = 60;
+        sd.BufferDesc.RefreshRate.Denominator = 1;
+        sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        sd.OutputWindow = dummy_hwnd;
+        sd.SampleDesc.Count = 1;
+        sd.SampleDesc.Quality = 0;
+        sd.Windowed = TRUE;
+        sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+
+        IDXGISwapChain* dummy_swap_chain = nullptr;
+        ID3D11Device* dummy_device = nullptr;
+        ID3D11DeviceContext* dummy_context = nullptr;
+        D3D_FEATURE_LEVEL feature_level = D3D_FEATURE_LEVEL_11_0;
+
+        HRESULT hr = D3D11CreateDeviceAndSwapChain(
+            nullptr,
+            D3D_DRIVER_TYPE_HARDWARE,
             nullptr,
             0,
             feature_levels,
@@ -442,30 +658,46 @@ bool Dx11Hook::ExtractSwapChainVTable(void** out_present, void** out_resize_buff
             &dummy_device,
             &feature_level,
             &dummy_context);
-    }
 
-    bool success = false;
-    if (SUCCEEDED(hr) && dummy_swap_chain != nullptr) {
-        void** vtable = *reinterpret_cast<void***>(dummy_swap_chain);
-        *out_present = vtable[8];         // IDXGISwapChain::Present
-        *out_resize_buffers = vtable[13]; // IDXGISwapChain::ResizeBuffers
-        success = true;
-    }
+        if (FAILED(hr)) {
+            hr = D3D11CreateDeviceAndSwapChain(
+                nullptr,
+                D3D_DRIVER_TYPE_WARP,
+                nullptr,
+                0,
+                feature_levels,
+                2,
+                D3D11_SDK_VERSION,
+                &sd,
+                &dummy_swap_chain,
+                &dummy_device,
+                &feature_level,
+                &dummy_context);
+        }
 
-    if (dummy_swap_chain != nullptr) {
-        dummy_swap_chain->Release();
-    }
-    if (dummy_context != nullptr) {
-        dummy_context->Release();
-    }
-    if (dummy_device != nullptr) {
-        dummy_device->Release();
+        if (SUCCEEDED(hr) && dummy_swap_chain != nullptr) {
+            void** vtable = *reinterpret_cast<void***>(dummy_swap_chain);
+            AddUniqueTarget(out_targets.present, out_targets.present_count, vtable[8]);
+            AddUniqueTarget(out_targets.resize_buffers, out_targets.resize_count, vtable[13]);
+
+            IDXGISwapChain1* sc1 = nullptr;
+            if (SUCCEEDED(dummy_swap_chain->QueryInterface(__uuidof(IDXGISwapChain1), reinterpret_cast<void**>(&sc1))) &&
+                sc1 != nullptr) {
+                void** vtable1 = *reinterpret_cast<void***>(sc1);
+                AddUniqueTarget(out_targets.present1, out_targets.present1_count, vtable1[22]);
+                sc1->Release();
+            }
+        }
+
+        if (dummy_swap_chain != nullptr) dummy_swap_chain->Release();
+        if (dummy_context != nullptr) dummy_context->Release();
+        if (dummy_device != nullptr) dummy_device->Release();
     }
 
     DestroyWindow(dummy_hwnd);
     UnregisterClassW(wc.lpszClassName, wc.hInstance);
 
-    return success;
+    return (out_targets.present_count > 0 || out_targets.present1_count > 0);
 }
 
 bool Dx11Hook::ExtractDirectInputVTable(
@@ -577,21 +809,80 @@ bool Dx11Hook::IsMouseDevice(IDirectInputDevice8W* device) {
     return false;
 }
 
+bool Dx11Hook::IsRealGameSwapChain(IDXGISwapChain* swap_chain, DXGI_SWAP_CHAIN_DESC* out_desc) {
+    if (swap_chain == nullptr) {
+        return false;
+    }
+    DXGI_SWAP_CHAIN_DESC sd = {};
+    if (FAILED(swap_chain->GetDesc(&sd)) || sd.OutputWindow == nullptr) {
+        return false;
+    }
+    if (!IsWindow(sd.OutputWindow) || !IsWindowVisible(sd.OutputWindow)) {
+        return false;
+    }
+    DWORD pid = 0;
+    GetWindowThreadProcessId(sd.OutputWindow, &pid);
+    if (pid != GetCurrentProcessId()) {
+        return false;
+    }
+    RECT rc = {};
+    if (!GetClientRect(sd.OutputWindow, &rc)) {
+        return false;
+    }
+    const LONG w = rc.right - rc.left;
+    const LONG h = rc.bottom - rc.top;
+    if (w < 320 || h < 240) {
+        // Ignore tiny helper/dummy swapchains created by mods/wrappers (e.g. SnowyMoon/ReShade/Steam)
+        return false;
+    }
+    if (out_desc != nullptr) {
+        *out_desc = sd;
+    }
+    return true;
+}
+
 void Dx11Hook::CreateRenderTarget(IDXGISwapChain* swap_chain) {
     if (swap_chain == nullptr || device_ == nullptr || main_rtv_ != nullptr) {
         return;
     }
 
     ID3D11Texture2D* back_buffer = nullptr;
-    if (SUCCEEDED(swap_chain->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&back_buffer))) &&
-        back_buffer != nullptr) {
-        D3D11_TEXTURE2D_DESC bb_desc = {};
-        back_buffer->GetDesc(&bb_desc);
-        bb_width_ = bb_desc.Width;
-        bb_height_ = bb_desc.Height;
-        device_->CreateRenderTargetView(back_buffer, nullptr, &main_rtv_);
-        back_buffer->Release();
+    const HRESULT hr_buf =
+        swap_chain->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&back_buffer));
+    if (FAILED(hr_buf) || back_buffer == nullptr) {
+        if (!logged_rtv_error_) {
+            logged_rtv_error_ = true;
+            core::Logger::Instance().Warn("DX11", "SwapChain::GetBuffer(0) failed: " + FormatHrHex(hr_buf));
+        }
+        return;
     }
+
+    D3D11_TEXTURE2D_DESC bb_desc = {};
+    back_buffer->GetDesc(&bb_desc);
+    bb_width_ = bb_desc.Width;
+    bb_height_ = bb_desc.Height;
+
+    HRESULT hr_rtv = device_->CreateRenderTargetView(back_buffer, nullptr, &main_rtv_);
+    if (FAILED(hr_rtv) || main_rtv_ == nullptr) {
+        // Fallback for TYPELESS backbuffers commonly used by SnowyMoon TAA / ReShade / HDR swapchains
+        D3D11_RENDER_TARGET_VIEW_DESC rtv_desc = {};
+        rtv_desc.Format = ResolveTypelessRtvFormat(bb_desc.Format);
+        rtv_desc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+        rtv_desc.Texture2D.MipSlice = 0;
+        hr_rtv = device_->CreateRenderTargetView(back_buffer, &rtv_desc, &main_rtv_);
+    }
+
+    if (FAILED(hr_rtv) || main_rtv_ == nullptr) {
+        if (!logged_rtv_error_) {
+            logged_rtv_error_ = true;
+            core::Logger::Instance().Warn(
+                "DX11",
+                "CreateRenderTargetView failed: " + FormatHrHex(hr_rtv) +
+                    " (format=" + std::to_string(static_cast<int>(bb_desc.Format)) +
+                    ", size=" + std::to_string(bb_desc.Width) + "x" + std::to_string(bb_desc.Height) + ")");
+        }
+    }
+    back_buffer->Release();
 }
 
 void Dx11Hook::CleanupRenderTarget() {
@@ -614,20 +905,54 @@ void Dx11Hook::CleanupRenderTarget() {
     bb_height_ = 0;
 }
 
+void Dx11Hook::ResetImGuiForNewDevice() {
+    WndProcHook::Instance().Shutdown();
+    nismara::ui::WebSurfaceBridge::Instance().ReleaseD3DResources();
+    nismara::ui::TextureManager::Instance().ReleaseAll();
+    if (imgui_initialized_.exchange(false)) {
+        ImGui_ImplDX11_Shutdown();
+        ImGui_ImplWin32_Shutdown();
+        ImGui::DestroyContext();
+    }
+    CleanupRenderTarget();
+    if (context_ != nullptr) {
+        context_->Release();
+        context_ = nullptr;
+    }
+    if (device_ != nullptr) {
+        device_->Release();
+        device_ = nullptr;
+    }
+    active_swap_chain_ = nullptr;
+    game_hwnd_ = nullptr;
+    logged_rtv_error_ = false;
+}
+
 void Dx11Hook::InitializeImGui(IDXGISwapChain* swap_chain) {
     if (imgui_initialized_.load() || swap_chain == nullptr) {
         return;
     }
 
-    if (FAILED(swap_chain->GetDevice(__uuidof(ID3D11Device), reinterpret_cast<void**>(&device_))) ||
-        device_ == nullptr) {
+    DXGI_SWAP_CHAIN_DESC sd = {};
+    if (!IsRealGameSwapChain(swap_chain, &sd)) {
+        return;
+    }
+
+    const HRESULT hr_dev =
+        swap_chain->GetDevice(__uuidof(ID3D11Device), reinterpret_cast<void**>(&device_));
+    if (FAILED(hr_dev) || device_ == nullptr) {
+        if (!logged_get_device_error_) {
+            logged_get_device_error_ = true;
+            core::Logger::Instance().Warn(
+                "DX11",
+                "SwapChain::GetDevice(ID3D11Device) failed: " + FormatHrHex(hr_dev) +
+                    " (game may be using DX12/Vulkan swapchain)");
+        }
         return;
     }
 
     device_->GetImmediateContext(&context_);
-
-    DXGI_SWAP_CHAIN_DESC sd = {};
-    swap_chain->GetDesc(&sd);
+    active_swap_chain_ = swap_chain;
     game_hwnd_ = sd.OutputWindow;
 
     IMGUI_CHECKVERSION();
@@ -647,6 +972,12 @@ void Dx11Hook::InitializeImGui(IDXGISwapChain* swap_chain) {
     WndProcHook::Instance().Install(game_hwnd_);
 
     imgui_initialized_.store(true);
+    core::Logger::Instance().Info(
+        "DX11",
+        "ImGui & WndProc initialized (" + std::to_string(sd.BufferDesc.Width) + "x" +
+            std::to_string(sd.BufferDesc.Height) +
+            ", fmt=" + std::to_string(static_cast<int>(sd.BufferDesc.Format)) +
+            ", swapEffect=" + std::to_string(static_cast<int>(sd.SwapEffect)) + ")");
 }
 
 BOOL WINAPI Dx11Hook::HookedSetCursorPos(int x, int y) {
@@ -768,35 +1099,66 @@ HRESULT STDMETHODCALLTYPE Dx11Hook::HookedDIGetDeviceData(
     return DI_OK;
 }
 
-HRESULT STDMETHODCALLTYPE Dx11Hook::HookedPresent(IDXGISwapChain* swap_chain, UINT sync_interval, UINT flags) {
-    auto& self = Dx11Hook::Instance();
-
-    if (self.shutting_down_.load() || self.original_present_ == nullptr) {
-        return (self.original_present_ != nullptr)
-            ? SafeCallPresent(self.original_present_, swap_chain, sync_interval, flags)
-            : S_OK;
+void Dx11Hook::RenderOverlayForSwapChain(IDXGISwapChain* swap_chain, const char* source_name) {
+    if (swap_chain == nullptr) {
+        return;
     }
 
-    // 1. If this is a test query, do not render or touch swap chain buffers
-    if (flags & DXGI_PRESENT_TEST) {
-        return SafeCallPresent(self.original_present_, swap_chain, sync_interval, flags);
-    }
-
-    // 2. If the window is minimized or not a valid window, do not render overlays
-    if (self.game_hwnd_ != nullptr && (IsIconic(self.game_hwnd_) || !IsWindow(self.game_hwnd_))) {
-        return SafeCallPresent(self.original_present_, swap_chain, sync_interval, flags);
-    }
+    present_calls_.fetch_add(1, std::memory_order_relaxed);
 
     try {
-        if (!self.imgui_initialized_.load()) {
-            // Stay completely inert while Nismara Companion is not running
-            if (!nismara::core::IsCompanionAppRunning()) {
-                return SafeCallPresent(self.original_present_, swap_chain, sync_interval, flags);
-            }
-            self.InitializeImGui(swap_chain);
+        DXGI_SWAP_CHAIN_DESC sd = {};
+        if (!IsRealGameSwapChain(swap_chain, &sd)) {
+            return;
+        }
+        if (IsIconic(sd.OutputWindow)) {
+            return;
         }
 
-        if (self.imgui_initialized_.load() && self.context_ != nullptr) {
+        if (!logged_first_present_) {
+            logged_first_present_ = true;
+            core::Logger::Instance().Info(
+                "DX11",
+                std::string("First frame received via ") + (source_name ? source_name : "Present") +
+                    " (" + std::to_string(sd.BufferDesc.Width) + "x" + std::to_string(sd.BufferDesc.Height) +
+                    ", fmt=" + std::to_string(static_cast<int>(sd.BufferDesc.Format)) +
+                    ", swapEffect=" + std::to_string(static_cast<int>(sd.SwapEffect)) + ")");
+        }
+
+        if (!imgui_initialized_.load()) {
+            // Stay completely inert while Nismara Companion is not running
+            if (!nismara::core::IsCompanionAppRunning()) {
+                return;
+            }
+            InitializeImGui(swap_chain);
+        } else if (swap_chain != active_swap_chain_ || game_hwnd_ != sd.OutputWindow || !IsWindow(game_hwnd_)) {
+            // SwapChain or output window changed (e.g. SnowyMoon/ReShade swapchain recreate or display mode switch)
+            ID3D11Device* incoming_dev = nullptr;
+            if (SUCCEEDED(swap_chain->GetDevice(__uuidof(ID3D11Device), reinterpret_cast<void**>(&incoming_dev))) &&
+                incoming_dev != nullptr) {
+                const bool same_device = (incoming_dev == device_);
+                incoming_dev->Release();
+                if (same_device) {
+                    CleanupRenderTarget();
+                    active_swap_chain_ = swap_chain;
+                    if (game_hwnd_ != sd.OutputWindow) {
+                        WndProcHook::Instance().Shutdown();
+                        game_hwnd_ = sd.OutputWindow;
+                        ImGui_ImplWin32_Shutdown();
+                        ImGui_ImplWin32_Init(game_hwnd_);
+                        WndProcHook::Instance().Install(game_hwnd_);
+                    }
+                } else {
+                    core::Logger::Instance().Info("DX11", "Detected new ID3D11Device on swapchain; re-initializing overlay");
+                    ResetImGuiForNewDevice();
+                    if (nismara::core::IsCompanionAppRunning()) {
+                        InitializeImGui(swap_chain);
+                    }
+                }
+            }
+        }
+
+        if (imgui_initialized_.load() && context_ != nullptr) {
             // Safety Guard: Strictly restrict phone overlay to active truck cabin driving sessions
             // AND require Nismara Companion to remain running.
             const bool was_visible = nismara::ui::TabletGui::Instance().IsVisible();
@@ -821,31 +1183,31 @@ HRESULT STDMETHODCALLTYPE Dx11Hook::HookedPresent(IDXGISwapChain* swap_chain, UI
                 can_render && nismara::ui::TabletGui::Instance().HasRadioNotification();
             const bool interactive_visible = tablet_visible || hud_edit_mode;
 
-            if (interactive_visible != self.last_frame_visible_) {
-                self.last_frame_visible_ = interactive_visible;
-                self.OnOverlayVisibilityChanged(interactive_visible);
+            if (interactive_visible != last_frame_visible_) {
+                last_frame_visible_ = interactive_visible;
+                OnOverlayVisibilityChanged(interactive_visible);
             }
-            if (!tablet_visible && !radio_notification && !hud_visible && self.main_rtv_ != nullptr) {
+            if (!tablet_visible && !radio_notification && !hud_visible && main_rtv_ != nullptr) {
                 // Immediately release swapchain backbuffer reference when all overlays are hidden
-                self.CleanupRenderTarget();
+                CleanupRenderTarget();
             }
 
             if (tablet_visible || radio_notification || hud_visible) {
-                if (self.main_rtv_ == nullptr) {
-                    self.CreateRenderTarget(swap_chain);
+                if (main_rtv_ == nullptr) {
+                    CreateRenderTarget(swap_chain);
                 }
 
-                if (self.main_rtv_ != nullptr) {
+                if (main_rtv_ != nullptr) {
                     if (tablet_visible) {
                         // Initialize and update Ultralight web surface bridge on-demand (NEVER for Cabin HUD!)
                         auto& web_bridge = nismara::ui::WebSurfaceBridge::Instance();
-                        if (!web_bridge.IsInitialized() && !self.web_bridge_init_attempted_) {
-                            self.web_bridge_init_attempted_ = true;
+                        if (!web_bridge.IsInitialized() && !web_bridge_init_attempted_) {
+                            web_bridge_init_attempted_ = true;
                             web_bridge.Initialize();
                         }
                         if (web_bridge.IsInitialized()) {
                             web_bridge.DispatchTelemetry();
-                            web_bridge.UpdateTexture(self.device_, self.context_);
+                            web_bridge.UpdateTexture(device_, context_);
                         }
                     }
 
@@ -853,11 +1215,11 @@ HRESULT STDMETHODCALLTYPE Dx11Hook::HookedPresent(IDXGISwapChain* swap_chain, UI
                     ImGui_ImplWin32_NewFrame();
                     {
                         ImGuiIO& frame_io = ImGui::GetIO();
-                        if (self.bb_width_ > 0 && self.bb_height_ > 0 &&
+                        if (bb_width_ > 0 && bb_height_ > 0 &&
                             frame_io.DisplaySize.x > 1.0f && frame_io.DisplaySize.y > 1.0f) {
                             frame_io.DisplayFramebufferScale = ImVec2(
-                                static_cast<float>(self.bb_width_) / frame_io.DisplaySize.x,
-                                static_cast<float>(self.bb_height_) / frame_io.DisplaySize.y);
+                                static_cast<float>(bb_width_) / frame_io.DisplaySize.x,
+                                static_cast<float>(bb_height_) / frame_io.DisplaySize.y);
                         } else {
                             frame_io.DisplayFramebufferScale = ImVec2(1.0f, 1.0f);
                         }
@@ -876,16 +1238,100 @@ HRESULT STDMETHODCALLTYPE Dx11Hook::HookedPresent(IDXGISwapChain* swap_chain, UI
                     }
 
                     ImGui::Render();
-                    self.context_->OMSetRenderTargets(1, &self.main_rtv_, nullptr);
+
+                    // Save & restore OM render targets so wrappers (SnowyMoon/ReShade/DXVK) keep intact pipeline state
+                    ID3D11RenderTargetView* prev_rtv = nullptr;
+                    ID3D11DepthStencilView* prev_dsv = nullptr;
+                    context_->OMGetRenderTargets(1, &prev_rtv, &prev_dsv);
+                    context_->OMSetRenderTargets(1, &main_rtv_, nullptr);
                     ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+                    context_->OMSetRenderTargets(1, &prev_rtv, prev_dsv);
+                    if (prev_rtv != nullptr) prev_rtv->Release();
+                    if (prev_dsv != nullptr) prev_dsv->Release();
                 }
             }
         }
     } catch (...) {
         // Overlay rendering error must never take down the swap chain
     }
+}
 
+HRESULT STDMETHODCALLTYPE Dx11Hook::HookedPresent(IDXGISwapChain* swap_chain, UINT sync_interval, UINT flags) {
+    auto& self = Dx11Hook::Instance();
+    if (self.shutting_down_.load() || self.original_present_ == nullptr) {
+        return (self.original_present_ != nullptr)
+            ? SafeCallPresent(self.original_present_, swap_chain, sync_interval, flags)
+            : S_OK;
+    }
+    if ((flags & DXGI_PRESENT_TEST) == 0 && !g_in_present_hook) {
+        g_in_present_hook = true;
+        self.RenderOverlayForSwapChain(swap_chain, "Present");
+        const HRESULT hr = SafeCallPresent(self.original_present_, swap_chain, sync_interval, flags);
+        g_in_present_hook = false;
+        return hr;
+    }
     return SafeCallPresent(self.original_present_, swap_chain, sync_interval, flags);
+}
+
+HRESULT STDMETHODCALLTYPE Dx11Hook::HookedPresentAlt(IDXGISwapChain* swap_chain, UINT sync_interval, UINT flags) {
+    auto& self = Dx11Hook::Instance();
+    if (self.shutting_down_.load() || self.original_present_alt_ == nullptr) {
+        return (self.original_present_alt_ != nullptr)
+            ? SafeCallPresent(self.original_present_alt_, swap_chain, sync_interval, flags)
+            : S_OK;
+    }
+    if ((flags & DXGI_PRESENT_TEST) == 0 && !g_in_present_hook) {
+        g_in_present_hook = true;
+        self.RenderOverlayForSwapChain(swap_chain, "Present(alt)");
+        const HRESULT hr = SafeCallPresent(self.original_present_alt_, swap_chain, sync_interval, flags);
+        g_in_present_hook = false;
+        return hr;
+    }
+    return SafeCallPresent(self.original_present_alt_, swap_chain, sync_interval, flags);
+}
+
+HRESULT STDMETHODCALLTYPE Dx11Hook::HookedPresent1(
+    IDXGISwapChain1* swap_chain,
+    UINT sync_interval,
+    UINT present_flags,
+    const DXGI_PRESENT_PARAMETERS* present_params) {
+    auto& self = Dx11Hook::Instance();
+    if (self.shutting_down_.load() || self.original_present1_ == nullptr) {
+        return (self.original_present1_ != nullptr)
+            ? SafeCallPresent1(self.original_present1_, swap_chain, sync_interval, present_flags, present_params)
+            : S_OK;
+    }
+    if ((present_flags & DXGI_PRESENT_TEST) == 0 && !g_in_present_hook) {
+        g_in_present_hook = true;
+        self.RenderOverlayForSwapChain(swap_chain, "Present1");
+        const HRESULT hr =
+            SafeCallPresent1(self.original_present1_, swap_chain, sync_interval, present_flags, present_params);
+        g_in_present_hook = false;
+        return hr;
+    }
+    return SafeCallPresent1(self.original_present1_, swap_chain, sync_interval, present_flags, present_params);
+}
+
+HRESULT STDMETHODCALLTYPE Dx11Hook::HookedPresent1Alt(
+    IDXGISwapChain1* swap_chain,
+    UINT sync_interval,
+    UINT present_flags,
+    const DXGI_PRESENT_PARAMETERS* present_params) {
+    auto& self = Dx11Hook::Instance();
+    if (self.shutting_down_.load() || self.original_present1_alt_ == nullptr) {
+        return (self.original_present1_alt_ != nullptr)
+            ? SafeCallPresent1(self.original_present1_alt_, swap_chain, sync_interval, present_flags, present_params)
+            : S_OK;
+    }
+    if ((present_flags & DXGI_PRESENT_TEST) == 0 && !g_in_present_hook) {
+        g_in_present_hook = true;
+        self.RenderOverlayForSwapChain(swap_chain, "Present1(alt)");
+        const HRESULT hr =
+            SafeCallPresent1(self.original_present1_alt_, swap_chain, sync_interval, present_flags, present_params);
+        g_in_present_hook = false;
+        return hr;
+    }
+    return SafeCallPresent1(self.original_present1_alt_, swap_chain, sync_interval, present_flags, present_params);
 }
 
 HRESULT STDMETHODCALLTYPE Dx11Hook::HookedResizeBuffers(
@@ -896,13 +1342,44 @@ HRESULT STDMETHODCALLTYPE Dx11Hook::HookedResizeBuffers(
     DXGI_FORMAT new_format,
     UINT swap_chain_flags) {
     auto& self = Dx11Hook::Instance();
-    try {
-        nismara::ui::WebSurfaceBridge::Instance().ReleaseD3DResources();
-        self.CleanupRenderTarget();
-    } catch (...) {}
+    if (self.active_swap_chain_ == nullptr || swap_chain == self.active_swap_chain_) {
+        try {
+            nismara::ui::WebSurfaceBridge::Instance().ReleaseD3DResources();
+            self.CleanupRenderTarget();
+        } catch (...) {}
+    }
 
     if (self.original_resize_buffers_ != nullptr) {
-        return self.original_resize_buffers_(
+        return SafeCallResizeBuffers(
+            self.original_resize_buffers_,
+            swap_chain,
+            buffer_count,
+            width,
+            height,
+            new_format,
+            swap_chain_flags);
+    }
+    return S_OK;
+}
+
+HRESULT STDMETHODCALLTYPE Dx11Hook::HookedResizeBuffersAlt(
+    IDXGISwapChain* swap_chain,
+    UINT buffer_count,
+    UINT width,
+    UINT height,
+    DXGI_FORMAT new_format,
+    UINT swap_chain_flags) {
+    auto& self = Dx11Hook::Instance();
+    if (self.active_swap_chain_ == nullptr || swap_chain == self.active_swap_chain_) {
+        try {
+            nismara::ui::WebSurfaceBridge::Instance().ReleaseD3DResources();
+            self.CleanupRenderTarget();
+        } catch (...) {}
+    }
+
+    if (self.original_resize_buffers_alt_ != nullptr) {
+        return SafeCallResizeBuffers(
+            self.original_resize_buffers_alt_,
             swap_chain,
             buffer_count,
             width,

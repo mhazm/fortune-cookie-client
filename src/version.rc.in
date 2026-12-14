@@ -24,7 +24,7 @@ BEGIN
             VALUE "LegalCopyright", "Copyright (C) 2026 Nismara Transport. All rights reserved.\0"
             VALUE "OriginalFilename", "NismaraTracker.dll\0"
             VALUE "ProductName", "Nismara Tracker\0"
-            VALUE "ProductVersion", "@PROJECT_VERSION@-beta\0"
+            VALUE "ProductVersion", "@NISMARA_FULL_VERSION@\0"
         END
     END
     BLOCK "VarFileInfo"

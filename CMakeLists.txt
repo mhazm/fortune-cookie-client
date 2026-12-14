@@ -3,7 +3,25 @@ cmake_minimum_required(VERSION 3.20)
 # Enable MSVC_RUNTIME_LIBRARY target property support (CMP0091)
 cmake_policy(SET CMP0091 NEW)
 
-project(NismaraTracker VERSION 1.0.9 LANGUAGES C CXX)
+set(NISMARA_PLUGIN_VERSION "" CACHE STRING "Override full NismaraTracker plugin version (e.g. 1.0.10-beta)")
+if(NOT NISMARA_PLUGIN_VERSION)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/plugin-version.json")
+        file(READ "${CMAKE_CURRENT_SOURCE_DIR}/plugin-version.json" _NISMARA_PLUGIN_JSON)
+        string(JSON NISMARA_PLUGIN_VERSION ERROR_VARIABLE _NISMARA_JSON_ERR GET "${_NISMARA_PLUGIN_JSON}" "version")
+        if(_NISMARA_JSON_ERR)
+            set(NISMARA_PLUGIN_VERSION "1.0.10-beta")
+        endif()
+    else()
+        set(NISMARA_PLUGIN_VERSION "1.0.10-beta")
+    endif()
+endif()
+string(REGEX MATCH "^[0-9]+\\.[0-9]+\\.[0-9]+" NISMARA_NUMERIC_VERSION "${NISMARA_PLUGIN_VERSION}")
+if(NOT NISMARA_NUMERIC_VERSION)
+    set(NISMARA_NUMERIC_VERSION "1.0.10")
+endif()
+set(NISMARA_FULL_VERSION "${NISMARA_PLUGIN_VERSION}")
+
+project(NismaraTracker VERSION ${NISMARA_NUMERIC_VERSION} LANGUAGES C CXX)
 
 # Enforce 64-bit target architecture
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
@@ -100,7 +118,7 @@ target_compile_definitions(NismaraTracker PRIVATE
     UNICODE
     _UNICODE
     IMGUI_IMPL_WIN32_DISABLE_GAMEPAD
-    NISMARA_VERSION="${PROJECT_VERSION}-beta"
+    NISMARA_VERSION="${NISMARA_FULL_VERSION}"
 )
 
 if(MSVC)

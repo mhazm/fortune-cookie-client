@@ -64,11 +64,30 @@ interface GameInfo {
 
 interface SystemStatus {
   companion_version: string;
+  plugin_version?: string;
   os_platform: string;
   steam_installed: boolean;
   steam_path: string;
   games: GameInfo[];
   gatekeeper_active: boolean;
+}
+
+interface PluginUpdateInfo {
+  available: boolean;
+  current_version: string;
+  latest_version: string;
+  notes: string;
+  pub_date: string;
+  requires_companion_update: boolean;
+  min_companion_version?: string | null;
+  download_size_bytes: number;
+}
+
+interface PluginApplyResult {
+  updated: boolean;
+  version: string;
+  web_ui_updated: boolean;
+  sync_reports: string[];
 }
 
 interface PluginConfigPayload {
@@ -350,6 +369,9 @@ export default function App() {
   const [showUpdateModal, setShowUpdateModal] = useState(false);
   const [updateDownloading, setUpdateDownloading] = useState(false);
   const [downloadProgress, setDownloadProgress] = useState<{ downloaded: number; total: number } | null>(null);
+  const [availablePluginUpdate, setAvailablePluginUpdate] = useState<PluginUpdateInfo | null>(null);
+  const [showPluginUpdateModal, setShowPluginUpdateModal] = useState(false);
+  const [pluginUpdating, setPluginUpdating] = useState(false);
   const [serverVersionAlert, setServerVersionAlert] = useState<{
     minVersion: string;
     latestVersion: string;
@@ -483,38 +505,102 @@ export default function App() {
     }
   };
 
-  // Check Updates
+  // Check In-Game Plugin Updates (independent channel from Companion desktop installer)
+  const checkForPluginUpdates = async (openModalIfAvailable = true): Promise<PluginUpdateInfo | null> => {
+    try {
+      const info = await invoke<PluginUpdateInfo>("check_plugin_update");
+      if (info?.available) {
+        setAvailablePluginUpdate(info);
+        if (openModalIfAvailable) {
+          setShowPluginUpdateModal(true);
+        }
+        return info;
+      }
+      setAvailablePluginUpdate(null);
+      return info;
+    } catch (err: any) {
+      console.warn("[PluginUpdater] check error:", err);
+      return null;
+    }
+  };
+
+  // Apply In-Game Plugin Update after user confirmation
+  const handleApplyPluginUpdate = async () => {
+    if (pluginUpdating) return;
+    setPluginUpdating(true);
+    try {
+      const res = await invoke<PluginApplyResult>("apply_plugin_update", {
+        customEts2Path: customEts2Path || null,
+        customAtsPath: customAtsPath || null,
+      });
+      setShowPluginUpdateModal(false);
+      setAvailablePluginUpdate(null);
+      notify(`Pelacak dalam game berhasil diperbarui ke versi v${res.version}.`);
+      await refreshSystemStatus();
+    } catch (err: any) {
+      console.warn("[PluginUpdater] apply error:", err);
+      const msg = typeof err === "string" ? err : err?.message;
+      notify(
+        msg || "Gagal memasang pembaruan pelacak. Pastikan game sudah ditutup lalu coba lagi.",
+        true
+      );
+    } finally {
+      setPluginUpdating(false);
+    }
+  };
+
+  // Check Updates (Desktop Companion + In-Game Plugin)
   const checkForUpdates = async (manual = false) => {
     setUpdateChecking(true);
+    let appUpdateFound = false;
+    let appCheckFailed = false;
     try {
       const update = await check();
       if (update?.available) {
+        appUpdateFound = true;
         setAvailableUpdate(update);
         setShowUpdateModal(true);
-        if (manual) notify(`Pembaruan v${update.version} tersedia.`);
+        if (manual) notify(`Pembaruan aplikasi v${update.version} tersedia.`);
       } else {
         setAvailableUpdate(null);
-        if (manual) notify(`Nismara Companion sudah versi terbaru (v${APP_VERSION}).`);
       }
     } catch (err: any) {
       console.warn("Tauri updater check error:", err);
       const errMsg = String(err?.message || err);
       if (errMsg.includes("404") || errMsg.includes("Could not fetch a valid release JSON")) {
         setAvailableUpdate(null);
-        if (manual) notify("Nismara Companion sudah versi terbaru.");
       } else if (errMsg.includes("fallback platforms")) {
+        appCheckFailed = true;
         if (manual) {
           notify(
             "Pembaruan otomatis belum tersedia untuk perangkat ini. Unduh versi terbaru di transport.nismara.web.id/dashboard/tracker.",
             true
           );
         }
-      } else if (manual) {
+      } else {
+        appCheckFailed = true;
+      }
+    }
+
+    const pluginInfo = await checkForPluginUpdates(!appUpdateFound);
+    if (!appUpdateFound) {
+      if (pluginInfo?.available) {
+        if (manual) notify(`Pembaruan pelacak v${pluginInfo.latest_version} tersedia.`);
+      } else if (pluginInfo?.requires_companion_update) {
+        if (manual) {
+          notify(
+            "Pembaruan pelacak membutuhkan versi Nismara Companion terbaru. Perbarui aplikasi terlebih dahulu.",
+            true
+          );
+        }
+      } else if (manual && !appCheckFailed) {
+        notify("Aplikasi dan pelacak dalam game sudah versi terbaru.");
+      } else if (manual && appCheckFailed) {
         notify("Gagal memeriksa pembaruan. Periksa koneksi internet Anda lalu coba lagi.", true);
       }
-    } finally {
-      setUpdateChecking(false);
     }
+
+    setUpdateChecking(false);
   };
 
   // Check Server Version Alert
@@ -3005,11 +3091,19 @@ export default function App() {
 
             {/* SYNC & UPDATE CARD */}
             <div className="p-6 rounded-2xl bg-slate-900/80 border border-slate-800 flex flex-wrap items-center justify-between gap-4">
-              <div className="space-y-1">
+              <div className="space-y-1.5">
                 <h4 className="text-sm font-bold text-white">Pembaruan Aplikasi &amp; Pelacak</h4>
                 <p className="text-xs text-slate-400">
-                  Periksa versi terbaru Nismara Companion dan perbarui pelacak dalam game Anda.
+                  Periksa versi terbaru Nismara Companion dan pelacak dalam game Anda.
                 </p>
+                <div className="flex flex-wrap items-center gap-2 pt-0.5 text-[11px] font-mono text-slate-400">
+                  <span className="px-2 py-0.5 rounded-md bg-slate-800/80 border border-slate-700/80 text-slate-300">
+                    Aplikasi: v{systemStatus?.companion_version || APP_VERSION}
+                  </span>
+                  <span className="px-2 py-0.5 rounded-md bg-slate-800/80 border border-slate-700/80 text-emerald-300">
+                    Pelacak: v{systemStatus?.plugin_version || APP_VERSION}
+                  </span>
+                </div>
               </div>
 
               <div className="flex flex-wrap items-center gap-2.5">
@@ -3026,13 +3120,23 @@ export default function App() {
                   <span>Buka Folder Log</span>
                 </button>
 
-                <button
-                  onClick={() => handleAutoSyncPlugins(false)}
-                  className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-semibold flex items-center gap-1.5 transition-all cursor-pointer"
-                >
-                  <FolderSync className="w-3.5 h-3.5 text-sky-400" />
-                  <span>Perbarui Pelacak</span>
-                </button>
+                {availablePluginUpdate?.available ? (
+                  <button
+                    onClick={() => setShowPluginUpdateModal(true)}
+                    className="px-3.5 py-2 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-emerald-300 text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Perbarui Pelacak v{availablePluginUpdate.latest_version}</span>
+                  </button>
+                ) : (
+                  <button
+                    onClick={() => handleAutoSyncPlugins(false)}
+                    className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-semibold flex items-center gap-1.5 transition-all cursor-pointer"
+                  >
+                    <FolderSync className="w-3.5 h-3.5 text-sky-400" />
+                    <span>Sinkronkan Pelacak</span>
+                  </button>
+                )}
 
                 <button
                   onClick={() => checkForUpdates(true)}
@@ -3331,6 +3435,60 @@ export default function App() {
         </div>
       )}
 
+      {/* PLUGIN UPDATE CONFIRMATION MODAL */}
+      {showPluginUpdateModal && availablePluginUpdate?.available && !showUpdateModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-md p-4 animate-in fade-in duration-150">
+          <div className="w-full max-w-md rounded-2xl bg-slate-900 border border-emerald-500/40 p-6 shadow-2xl text-slate-200 space-y-5">
+            <div className="flex items-center gap-3">
+              <div className="w-10 h-10 rounded-xl bg-emerald-500/20 border border-emerald-500/40 flex items-center justify-center text-emerald-400">
+                <FolderSync className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="text-base font-bold text-white">Pembaruan Pelacak Tersedia</h3>
+                <div className="flex items-center gap-2 text-xs font-mono text-emerald-400">
+                  <span>
+                    v{availablePluginUpdate.current_version} -&gt; v{availablePluginUpdate.latest_version}
+                  </span>
+                  {availablePluginUpdate.download_size_bytes > 0 && (
+                    <span className="text-slate-400">
+                      ({(availablePluginUpdate.download_size_bytes / (1024 * 1024)).toFixed(1)} MB)
+                    </span>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            <p className="text-xs text-slate-300 leading-relaxed">
+              Pembaruan pelacak dalam game sudah siap dipasang. Nismara Companion tidak perlu dipasang ulang atau dimulai ulang.
+            </p>
+
+            {availablePluginUpdate.notes && (
+              <div className="p-3 rounded-xl bg-slate-950/70 border border-slate-800 text-xs text-slate-300 leading-relaxed max-h-36 overflow-y-auto whitespace-pre-line">
+                {availablePluginUpdate.notes}
+              </div>
+            )}
+
+            <div className="pt-2 flex items-center justify-end gap-3">
+              <button
+                onClick={() => setShowPluginUpdateModal(false)}
+                disabled={pluginUpdating}
+                className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold cursor-pointer disabled:opacity-50"
+              >
+                Nanti
+              </button>
+              <button
+                onClick={handleApplyPluginUpdate}
+                disabled={pluginUpdating}
+                className="px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs flex items-center gap-2 cursor-pointer shadow-lg shadow-emerald-500/20 disabled:opacity-50"
+              >
+                <Download className={`w-3.5 h-3.5 ${pluginUpdating ? "animate-bounce" : ""}`} />
+                <span>{pluginUpdating ? "Memasang..." : "Perbarui Pelacak"}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* UPDATE MODAL */}
       {showUpdateModal && availableUpdate && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-md p-4 animate-in fade-in duration-150">
@@ -3520,7 +3678,7 @@ export default function App() {
                 {game.plugin_outdated
                   ? "Pembaruan Pelacak Tersedia"
                   : game.plugin_installed
-                  ? `Pelacak Aktif (v${APP_VERSION})`
+                  ? `Pelacak Aktif (v${systemStatus?.plugin_version || APP_VERSION})`
                   : "Pelacak Belum Terpasang"}
               </span>
             </div>

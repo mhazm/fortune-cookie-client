@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Nismara Companion",
-  "version": "1.0.9-beta",
+  "version": "1.0.10-beta",
   "identifier": "id.web.nismara.companion",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -49,6 +49,7 @@
     ],
     "resources": [
       "resources/NismaraTracker.dll",
+      "resources/plugin_version.txt",
       "resources/runtime/**/*",
       "resources/web-ui/**/*"
     ]
