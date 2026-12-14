@@ -3,8 +3,10 @@
 #include "core/companion_gate.hpp"
 #include "core/config_manager.hpp"
 #include "core/logger.hpp"
+#include "core/radio_link.hpp"
 #include "core/telemetry_state.hpp"
 #include "hooks/dx11_hook.hpp"
+#include "ui/cabin_hud.hpp"
 #include "ui/tablet_gui.hpp"
 
 #include "imgui.h"
@@ -84,6 +86,16 @@ void WndProcHook::CancelKeyboardCapture() {
     capturing_keyboard_.store(false);
 }
 
+void WndProcHook::StartRadioKeyboardCapture() {
+    capturing_keyboard_.store(false);
+    radio_capture_deadline_ms_.store(static_cast<int64_t>(GetTickCount64()) + 8000);
+    radio_capturing_keyboard_.store(true);
+}
+
+void WndProcHook::CancelRadioKeyboardCapture() {
+    radio_capturing_keyboard_.store(false);
+}
+
 void WndProcHook::TriggerOverlayToggle() {
     // Gatekeeper 1: Only toggle phone if Nismara Companion App is running in the background!
     if (!nismara::core::IsCompanionAppRunning()) {
@@ -144,22 +156,34 @@ LRESULT CALLBACK WndProcHook::HookedWndProc(HWND hWnd, UINT uMsg, WPARAM wParam,
         return SafeCallWindowProc(self.original_wndproc_, self.is_unicode_, hWnd, uMsg, wParam, lParam);
     }
 
-    // Handle keyboard/mouse side-button capture mode (when driver clicks "Ubah Tombol" inside Phone Settings)
-    if (self.capturing_keyboard_.load()) {
+    // Handle keyboard/mouse side-button capture mode (Phone Settings or Radio PTT)
+    if (self.radio_capturing_keyboard_.load() &&
+        static_cast<int64_t>(GetTickCount64()) > self.radio_capture_deadline_ms_.load()) {
+        self.radio_capturing_keyboard_.store(false);
+    }
+    if (self.capturing_keyboard_.load() || self.radio_capturing_keyboard_.load()) {
+        const bool capture_radio = self.radio_capturing_keyboard_.load();
         if (uMsg == WM_KEYDOWN || uMsg == WM_SYSKEYDOWN) {
             const int vk = static_cast<int>(wParam);
             if (vk == VK_ESCAPE) {
                 self.capturing_keyboard_.store(false);
+                self.radio_capturing_keyboard_.store(false);
                 return 0;
             }
             if (!IsPureModifierVk(vk)) {
                 const int mod = CurrentModifierMask();
-                nismara::core::ConfigManager::Instance().SetToggleHotkey(vk, mod);
+                if (capture_radio) {
+                    nismara::core::ConfigManager::Instance().SetRadioPttHotkey(vk, mod);
+                } else {
+                    nismara::core::ConfigManager::Instance().SetToggleHotkey(vk, mod);
+                }
                 nismara::core::ConfigManager::Instance().Save();
                 nismara::core::Logger::Instance().Info(
                     "INPUT",
-                    "Captured keyboard hotkey: " + nismara::core::ConfigManager::FormatHotkeyLabel(vk, mod));
+                    std::string(capture_radio ? "Captured radio PTT hotkey: " : "Captured keyboard hotkey: ") +
+                        nismara::core::ConfigManager::FormatHotkeyLabel(vk, mod));
                 self.capturing_keyboard_.store(false);
+                self.radio_capturing_keyboard_.store(false);
                 return 0;
             }
             return 0;
@@ -168,22 +192,80 @@ LRESULT CALLBACK WndProcHook::HookedWndProc(HWND hWnd, UINT uMsg, WPARAM wParam,
             const WORD xbtn = GET_XBUTTON_WPARAM(wParam);
             const int vk = (xbtn == XBUTTON2) ? VK_XBUTTON2 : VK_XBUTTON1;
             const int mod = CurrentModifierMask();
-            nismara::core::ConfigManager::Instance().SetToggleHotkey(vk, mod);
+            if (capture_radio) {
+                nismara::core::ConfigManager::Instance().SetRadioPttHotkey(vk, mod);
+            } else {
+                nismara::core::ConfigManager::Instance().SetToggleHotkey(vk, mod);
+            }
             nismara::core::ConfigManager::Instance().Save();
             nismara::core::Logger::Instance().Info(
                 "INPUT",
-                "Captured mouse hotkey: " + nismara::core::ConfigManager::FormatHotkeyLabel(vk, mod));
+                std::string(capture_radio ? "Captured radio PTT mouse button: " : "Captured mouse hotkey: ") +
+                    nismara::core::ConfigManager::FormatHotkeyLabel(vk, mod));
             self.capturing_keyboard_.store(false);
+            self.radio_capturing_keyboard_.store(false);
             return 0;
         }
     }
 
+    // Radio PTT (keyboard): track hold state without swallowing the key.
+    if (uMsg == WM_KEYDOWN || uMsg == WM_SYSKEYDOWN || uMsg == WM_KEYUP || uMsg == WM_SYSKEYUP) {
+        const auto cfg = nismara::core::ConfigManager::Instance().GetConfig();
+        if (static_cast<int>(wParam) == cfg.radio_ptt_vk) {
+            const bool is_down = (uMsg == WM_KEYDOWN || uMsg == WM_SYSKEYDOWN);
+            const int cur_mod = CurrentModifierMask();
+            const bool mod_ok =
+                (cfg.radio_ptt_mod == 0 && cur_mod == 0) ||
+                (cfg.radio_ptt_mod != 0 && cur_mod == cfg.radio_ptt_mod);
+            if (is_down && mod_ok && nismara::core::IsCompanionAppRunning()) {
+                nismara::core::RadioLink::Instance().SetKeyboardPtt(true);
+            } else if (!is_down) {
+                nismara::core::RadioLink::Instance().SetKeyboardPtt(false);
+            }
+        }
+    }
+
     // Check toggle hotkey (Keyboard + optional Ctrl/Alt/Shift modifiers, Default: VK_F11)
+    // and Cabin HUD hotkeys (Default: Alt+A toggle, Alt+Shift+A edit position, ESC exits edit mode)
     if (uMsg == WM_KEYDOWN || uMsg == WM_SYSKEYDOWN) {
         const auto cfg = nismara::core::ConfigManager::Instance().GetConfig();
         const bool is_repeat = (lParam & (1LL << 30)) != 0;
-        if (static_cast<int>(wParam) == cfg.toggle_hotkey_vk && !is_repeat) {
-            const int cur_mod = CurrentModifierMask();
+        const int vk = static_cast<int>(wParam);
+        const int cur_mod = CurrentModifierMask();
+
+        if (!is_repeat && vk == VK_ESCAPE && nismara::ui::CabinHud::Instance().IsEditMode()) {
+            nismara::ui::CabinHud::Instance().SetEditMode(false);
+            Dx11Hook::Instance().OnOverlayVisibilityChanged(nismara::ui::TabletGui::Instance().IsVisible());
+            return 0;
+        }
+
+        if (!is_repeat && nismara::core::IsCompanionAppRunning() &&
+            nismara::core::TelemetryState::Instance().IsInCabinDrivingSession()) {
+            const auto hud_cfg = nismara::ui::CabinHud::Instance().GetSettings();
+            const bool edit_match =
+                hud_cfg.edit_hotkey_vk > 0 && vk == hud_cfg.edit_hotkey_vk &&
+                ((hud_cfg.edit_hotkey_mod == 0 && cur_mod == 0) ||
+                 (hud_cfg.edit_hotkey_mod != 0 && cur_mod == hud_cfg.edit_hotkey_mod));
+            if (edit_match) {
+                nismara::ui::CabinHud::Instance().ToggleEditMode();
+                const bool interactive =
+                    nismara::ui::TabletGui::Instance().IsVisible() ||
+                    nismara::ui::CabinHud::Instance().IsEditMode();
+                Dx11Hook::Instance().OnOverlayVisibilityChanged(interactive);
+                return 0;
+            }
+
+            const bool toggle_match =
+                hud_cfg.toggle_hotkey_vk > 0 && vk == hud_cfg.toggle_hotkey_vk &&
+                ((hud_cfg.toggle_hotkey_mod == 0 && cur_mod == 0) ||
+                 (hud_cfg.toggle_hotkey_mod != 0 && cur_mod == hud_cfg.toggle_hotkey_mod));
+            if (toggle_match) {
+                nismara::ui::CabinHud::Instance().ToggleEnabled();
+                return 0;
+            }
+        }
+
+        if (vk == cfg.toggle_hotkey_vk && !is_repeat) {
             if ((cfg.toggle_hotkey_mod == 0 && cur_mod == 0) ||
                 (cfg.toggle_hotkey_mod != 0 && cur_mod == cfg.toggle_hotkey_mod)) {
                 self.TriggerOverlayToggle();
@@ -207,16 +289,22 @@ LRESULT CALLBACK WndProcHook::HookedWndProc(HWND hWnd, UINT uMsg, WPARAM wParam,
         }
     }
 
-    // On focus loss (Alt+Tab, Windows key, task switch), automatically close overlay
+    // On focus loss (Alt+Tab, Windows key, task switch), automatically close overlay & HUD edit mode
     if ((uMsg == WM_ACTIVATE && LOWORD(wParam) == WA_INACTIVE) || uMsg == WM_KILLFOCUS) {
-        if (nismara::ui::TabletGui::Instance().IsVisible()) {
+        nismara::core::RadioLink::Instance().SetKeyboardPtt(false);
+        const bool was_open =
+            nismara::ui::TabletGui::Instance().IsVisible() ||
+            nismara::ui::CabinHud::Instance().IsEditMode();
+        if (was_open) {
             nismara::ui::TabletGui::Instance().SetVisible(false);
+            nismara::ui::CabinHud::Instance().SetEditMode(false);
             Dx11Hook::Instance().OnOverlayVisibilityChanged(false);
         }
     }
 
-    // When tablet overlay is visible, route inputs to ImGui and block game camera/controls
-    if (nismara::ui::TabletGui::Instance().IsVisible() && ImGui::GetCurrentContext() != nullptr) {
+    // When tablet overlay or Cabin HUD Edit Mode is active, route inputs to ImGui and block game camera/controls
+    if ((nismara::ui::TabletGui::Instance().IsVisible() || nismara::ui::CabinHud::Instance().IsEditMode()) &&
+        ImGui::GetCurrentContext() != nullptr) {
         ImGui_ImplWin32_WndProcHandler(hWnd, uMsg, wParam, lParam);
 
         switch (uMsg) {

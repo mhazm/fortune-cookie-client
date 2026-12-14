@@ -282,11 +282,48 @@ pub fn sync_pending_offline_jobs(
         return report;
     }
 
-    for (path, json_body, _summary) in entries {
+    for (path, json_body, summary) in entries {
+        // Strip `routePath` before uploading to server (zero server route bandwidth);
+        // `journalProof` HMAC does not hash `routePath`, so stripping keeps proof 100% valid.
+        let mut extracted_route_points: Vec<serde_json::Value> = Vec::new();
+        let mut extracted_draft_url: Option<String> = None;
+        let mut send_body = json_body.clone();
+        if summary.end_event == "complete" {
+            if let Ok(mut body_val) = serde_json::from_str::<serde_json::Value>(&json_body) {
+                if let Some(obj) = body_val.as_object_mut() {
+                    if let Some(durl) = obj
+                        .get("draftRouteUrl")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                    {
+                        extracted_draft_url = Some(durl);
+                    }
+                    if let Some(pts) = obj
+                        .remove("routePath")
+                        .and_then(|v| v.as_array().cloned())
+                    {
+                        if !pts.is_empty() || extracted_draft_url.is_some() {
+                            extracted_route_points = pts;
+                            obj.insert(
+                                "routeUploadMode".to_string(),
+                                serde_json::Value::String("direct_r2".to_string()),
+                            );
+                            obj.insert(
+                                "routePointsCount".to_string(),
+                                serde_json::json!(extracted_route_points.len()),
+                            );
+                            send_body = body_val.to_string();
+                        }
+                    }
+                }
+            }
+        }
+
         match security::perform_signed_http(
             "POST",
             "/api/tracker/jobs/sync-offline",
-            Some(&json_body),
+            Some(&send_body),
             Some(driver_token),
             companion_version,
             None,
@@ -301,6 +338,27 @@ pub fn sync_pending_offline_jobs(
                         .unwrap_or(false);
 
                 if is_ok {
+                    if !extracted_route_points.is_empty() || extracted_draft_url.is_some() {
+                        let job_id = parsed
+                            .as_ref()
+                            .and_then(|v| v.get("data"))
+                            .and_then(|d| d.get("jobId"))
+                            .and_then(|id| {
+                                id.as_str()
+                                    .map(|s| s.to_string())
+                                    .or_else(|| id.as_i64().map(|n| n.to_string()))
+                            })
+                            .unwrap_or_default();
+                        if !job_id.is_empty() {
+                            crate::route_upload::enqueue_pending_route_file(
+                                data_dir,
+                                &job_id,
+                                &summary.game_id,
+                                &extracted_route_points,
+                                extracted_draft_url.as_deref(),
+                            );
+                        }
+                    }
                     let _ = fs::remove_file(&path);
                     report.synced += 1;
                 } else if resp.status == 403 || resp.status == 400 {
@@ -340,4 +398,269 @@ pub fn sync_pending_offline_jobs(
 
     report.remaining = count_pending_outbox_files(data_dir);
     report
+}
+
+fn json_string_field(v: &serde_json::Value, key: &str) -> String {
+    v.get(key)
+        .and_then(|x| {
+            x.as_str()
+                .map(|s| s.trim().to_string())
+                .or_else(|| x.as_i64().map(|n| n.to_string()))
+        })
+        .unwrap_or_default()
+}
+
+fn json_f64_field(v: &serde_json::Value, key: &str) -> f64 {
+    v.get(key)
+        .and_then(|x| x.as_f64())
+        .filter(|n| n.is_finite())
+        .unwrap_or(0.0)
+}
+
+/// Hydrates fresher active job progress from local encrypted `data/jobs/active_{ets2,ats}.nsmjob`
+/// onto the `/api/tracker/me` `ongoingJob.checkpoint` payload so the Active Delivery card always
+/// shows up-to-date distance, fuel, damage, and passenger satisfaction even before the 15-min cloud snapshot.
+pub fn hydrate_ongoing_job_from_local_vault(
+    profile_json: &mut serde_json::Value,
+    data_dir: &Path,
+    driver_token: &str,
+) {
+    if driver_token.trim().is_empty() {
+        return;
+    }
+
+    let ongoing = if profile_json
+        .get("driver")
+        .and_then(|d| d.get("ongoingJob"))
+        .map(|o| o.is_object())
+        .unwrap_or(false)
+    {
+        profile_json
+            .get_mut("driver")
+            .and_then(|d| d.get_mut("ongoingJob"))
+    } else if profile_json
+        .get("data")
+        .and_then(|d| d.get("driver"))
+        .and_then(|d| d.get("ongoingJob"))
+        .map(|o| o.is_object())
+        .unwrap_or(false)
+    {
+        profile_json
+            .get_mut("data")
+            .and_then(|d| d.get_mut("driver"))
+            .and_then(|d| d.get_mut("ongoingJob"))
+    } else if profile_json
+        .get("data")
+        .and_then(|d| d.get("ongoingJob"))
+        .map(|o| o.is_object())
+        .unwrap_or(false)
+    {
+        profile_json
+            .get_mut("data")
+            .and_then(|d| d.get_mut("ongoingJob"))
+    } else if profile_json
+        .get("ongoingJob")
+        .map(|o| o.is_object())
+        .unwrap_or(false)
+    {
+        profile_json.get_mut("ongoingJob")
+    } else {
+        None
+    };
+
+    let Some(ongoing_obj) = ongoing.and_then(|v| v.as_object_mut()) else {
+        return;
+    };
+
+    let job_id = ongoing_obj
+        .get("jobId")
+        .and_then(|v| {
+            v.as_str()
+                .map(|s| s.trim().to_string())
+                .or_else(|| v.as_i64().map(|n| n.to_string()))
+        })
+        .unwrap_or_default();
+    let client_uuid = ongoing_obj
+        .get("clientJobUuid")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let src_city = ongoing_obj
+        .get("sourceCity")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let dst_city = ongoing_obj
+        .get("destinationCity")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let cargo_name = ongoing_obj
+        .get("cargoName")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let job_cat = ongoing_obj
+        .get("jobCategory")
+        .and_then(|v| v.as_str())
+        .unwrap_or("truck")
+        .trim()
+        .to_string();
+
+    let jobs_dir = data_dir.join("jobs");
+    for fname in ["active_ets2.nsmjob", "active_ats.nsmjob"] {
+        let path = jobs_dir.join(fname);
+        let Ok(sealed) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Some(plaintext) = security::unseal_job_vault_blob(&sealed, driver_token) else {
+            continue;
+        };
+        let Ok(doc) = serde_json::from_str::<serde_json::Value>(&plaintext) else {
+            continue;
+        };
+        let Some(state) = doc.get("state").filter(|s| s.is_object()) else {
+            continue;
+        };
+
+        let v_job_id = json_string_field(&doc, "serverJobId");
+        let v_uuid = json_string_field(&doc, "clientJobUuid");
+        let v_src = json_string_field(&doc, "sourceCity");
+        let v_dst = json_string_field(&doc, "destinationCity");
+        let v_cargo = json_string_field(&doc, "cargoName");
+        let v_cat = json_string_field(&doc, "jobCategory");
+
+        let matched = (!job_id.is_empty() && !v_job_id.is_empty() && job_id == v_job_id)
+            || (!client_uuid.is_empty() && !v_uuid.is_empty() && client_uuid == v_uuid)
+            || (!src_city.is_empty()
+                && !dst_city.is_empty()
+                && src_city.eq_ignore_ascii_case(&v_src)
+                && dst_city.eq_ignore_ascii_case(&v_dst)
+                && (job_cat == "coach"
+                    || v_cat == "coach"
+                    || cargo_name.eq_ignore_ascii_case(&v_cargo)));
+
+        if !matched {
+            continue;
+        }
+
+        let local_driven = json_f64_field(state, "drivenDistanceKm").max(0.0);
+        let local_fuel = json_f64_field(state, "fuelUsedLiters").max(0.0);
+        let local_veh_dmg = json_f64_field(state, "accumVehicleDamage").clamp(0.0, 1.0);
+        let local_trl_dmg = json_f64_field(state, "accumTrailerDamage").clamp(0.0, 1.0);
+        let local_crg_dmg = json_f64_field(state, "accumCargoDamage").clamp(0.0, 1.0);
+        let local_stage = state
+            .get("coachCurrentStage")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let local_sat_raw = json_f64_field(state, "coachSatisfaction");
+        let local_sat_pct = if local_sat_raw > 0.0 && local_sat_raw <= 1.0 {
+            local_sat_raw * 100.0
+        } else if local_sat_raw > 1.0 {
+            local_sat_raw.clamp(0.0, 100.0)
+        } else {
+            100.0
+        };
+        let local_planned = json_f64_field(&doc, "plannedDistanceKm").max(0.0);
+
+        if local_planned > 0.0 {
+            let cur_planned = ongoing_obj
+                .get("plannedDistanceKm")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            if cur_planned <= 0.0 {
+                ongoing_obj.insert("plannedDistanceKm".to_string(), serde_json::json!(local_planned));
+            }
+        }
+
+        let cp_entry = ongoing_obj
+            .entry("checkpoint".to_string())
+            .or_insert_with(|| serde_json::json!({}));
+        if !cp_entry.is_object() {
+            *cp_entry = serde_json::json!({});
+        }
+        if let Some(cp) = cp_entry.as_object_mut() {
+            let cur_driven = cp.get("drivenDistanceKm").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let cur_fuel = cp.get("fuelUsedLiters").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let cur_veh = cp.get("accumVehicleDamage").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let cur_trl = cp.get("accumTrailerDamage").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let cur_crg = cp.get("accumCargoDamage").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let cur_stage = cp.get("currentStage").and_then(|v| v.as_u64()).unwrap_or(0);
+
+            cp.insert("drivenDistanceKm".to_string(), serde_json::json!(cur_driven.max(local_driven)));
+            cp.insert("fuelUsedLiters".to_string(), serde_json::json!(cur_fuel.max(local_fuel)));
+            cp.insert("accumVehicleDamage".to_string(), serde_json::json!(cur_veh.max(local_veh_dmg)));
+            cp.insert("accumTrailerDamage".to_string(), serde_json::json!(cur_trl.max(local_trl_dmg)));
+            cp.insert("accumCargoDamage".to_string(), serde_json::json!(cur_crg.max(local_crg_dmg)));
+            cp.insert("currentStage".to_string(), serde_json::json!(cur_stage.max(local_stage)));
+            if local_driven >= cur_driven && (job_cat == "coach" || v_cat == "coach") {
+                cp.insert("passengerSatisfaction".to_string(), serde_json::json!(local_sat_pct));
+            }
+        }
+        break;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hydrate_ongoing_job_merges_fresher_local_vault_monotonically() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "nismara_job_sync_hydrate_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp_dir);
+        let jobs_dir = temp_dir.join("jobs");
+        fs::create_dir_all(&jobs_dir).expect("create jobs dir");
+
+        let token = "test-driver-token-12345";
+        let vault_doc = serde_json::json!({
+            "serverJobId": "89",
+            "clientJobUuid": "uuid-89",
+            "sourceCity": "Sevilla",
+            "destinationCity": "Málaga",
+            "cargoName": "Rye",
+            "plannedDistanceKm": 223,
+            "jobCategory": "truck",
+            "state": {
+                "drivenDistanceKm": 187.2,
+                "fuelUsedLiters": 64.5,
+                "accumVehicleDamage": 0.02,
+                "accumTrailerDamage": 0.0,
+                "accumCargoDamage": 0.05
+            }
+        });
+        let sealed = security::seal_job_vault_blob(&vault_doc.to_string(), token).expect("seal");
+        fs::write(jobs_dir.join("active_ets2.nsmjob"), sealed).expect("write vault");
+
+        let mut profile = serde_json::json!({
+            "success": true,
+            "driver": {
+                "ongoingJob": {
+                    "jobId": "89",
+                    "sourceCity": "Sevilla",
+                    "destinationCity": "Málaga",
+                    "cargoName": "Rye",
+                    "plannedDistanceKm": 0,
+                    "checkpoint": null
+                }
+            }
+        });
+
+        hydrate_ongoing_job_from_local_vault(&mut profile, &temp_dir, token);
+
+        let oj = &profile["driver"]["ongoingJob"];
+        assert_eq!(oj["plannedDistanceKm"].as_f64().unwrap(), 223.0);
+        assert!((oj["checkpoint"]["drivenDistanceKm"].as_f64().unwrap() - 187.2).abs() < 0.01);
+        assert!((oj["checkpoint"]["fuelUsedLiters"].as_f64().unwrap() - 64.5).abs() < 0.01);
+        assert!((oj["checkpoint"]["accumVehicleDamage"].as_f64().unwrap() - 0.02).abs() < 0.001);
+        assert!((oj["checkpoint"]["accumCargoDamage"].as_f64().unwrap() - 0.05).abs() < 0.001);
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
 }

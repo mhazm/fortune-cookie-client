@@ -1,6 +1,7 @@
 #include "ui/tablet_gui.hpp"
 #include "ui/texture_manager.hpp"
 #include "ui/web_surface_bridge.hpp"
+#include "core/radio_link.hpp"
 #include "hooks/dx11_hook.hpp"
 #include "core/api_client.hpp"
 #include "core/client_security.hpp"
@@ -2910,7 +2911,7 @@ void TabletGui::RenderAppGarage(
                 ImGui::TextWrapped("%s", title.c_str());
                 ImGui::PopFont();
 
-                ImGui::TextDisabled("Live Odo: %.0f km  |  Chassis: %s", snap.odometer_km, fl.wheels.empty() ? "4x2" : fl.wheels.c_str());
+                ImGui::TextDisabled("Odo: %.0f km  |  Chassis: %s", fl.odometer, fl.wheels.empty() ? "4x2" : fl.wheels.c_str());
                 ImGui::TextColored(
                     fl.maintenance_needed ? ImVec4(0.94f, 0.27f, 0.27f, 1.0f) : ImVec4(0.20f, 0.83f, 0.60f, 1.0f),
                     fl.maintenance_needed ? "Status: MEMERLUKAN SERVIS" : "Status: SEHAT (PRIMA)");
@@ -3622,13 +3623,76 @@ void TabletGui::RenderAppSettings(
         ImGui::PopFont();
         ImGui::Separator();
         ImGui::Spacing();
-        ImGui::TextDisabled("Versi Plugin: v1.0.6-beta (x64 Release)");
+#ifndef NISMARA_VERSION
+        ImGui::TextDisabled("Versi Plugin: v1.0.8-beta (x64 Release)");
+#else
+        ImGui::TextDisabled("Versi Plugin: v" NISMARA_VERSION " (x64 Release)");
+#endif
         ImGui::TextDisabled("Engine: SCS Telemetry SDK v1.17");
         ImGui::TextDisabled("Graphics: DirectX 11 Hook (MinHook)");
     }
     ImGui::EndChild();
 
     ImGui::PopStyleVar();
+}
+
+bool TabletGui::HasRadioNotification() const {
+    const auto radio = nismara::core::RadioLink::Instance().GetState();
+    return !radio.speakers.empty() || radio.transmitting;
+}
+
+void TabletGui::RenderRadioNotification() {
+    const auto radio = nismara::core::RadioLink::Instance().GetState();
+    if (radio.speakers.empty() && !radio.transmitting) {
+        return;
+    }
+
+    const ImGuiIO& io = ImGui::GetIO();
+    ImGui::SetNextWindowPos(
+        ImVec2(io.DisplaySize.x - 18.0f, 18.0f),
+        ImGuiCond_Always,
+        ImVec2(1.0f, 0.0f));
+    ImGui::SetNextWindowSize(ImVec2(232.0f, 0.0f), ImGuiCond_Always);
+
+    const ImGuiWindowFlags flags =
+        ImGuiWindowFlags_NoDecoration |
+        ImGuiWindowFlags_NoSavedSettings |
+        ImGuiWindowFlags_NoFocusOnAppearing |
+        ImGuiWindowFlags_NoNav |
+        ImGuiWindowFlags_NoInputs |
+        ImGuiWindowFlags_NoMove;
+
+    const ImVec4 green(0.20f, 0.83f, 0.60f, 1.0f);
+    const ImVec4 red(0.98f, 0.45f, 0.45f, 1.0f);
+    const ImVec4 muted(0.58f, 0.65f, 0.75f, 1.0f);
+
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.02f, 0.05f, 0.09f, 0.93f));
+    ImGui::PushStyleColor(ImGuiCol_Border, radio.transmitting ? ImVec4(0.98f, 0.45f, 0.45f, 0.55f) : ImVec4(0.20f, 0.83f, 0.60f, 0.45f));
+    ImGui::PushStyleColor(ImGuiCol_Separator, ImVec4(1.0f, 1.0f, 1.0f, 0.10f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 12.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12.0f, 10.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6.0f, 5.0f));
+
+    if (ImGui::Begin("##NismaraRadioNotif", nullptr, flags)) {
+        ImGui::TextColored(green, "RADIO");
+        if (!radio.channel.empty()) {
+            ImGui::SameLine();
+            ImGui::TextColored(muted, "%s", radio.channel.c_str());
+        }
+        ImGui::Separator();
+
+        if (radio.transmitting) {
+            ImGui::TextColored(red, "Kamu sedang bicara");
+        }
+        for (const auto& speaker : radio.speakers) {
+            ImGui::TextColored(green, "- %s", speaker.c_str());
+        }
+    }
+    ImGui::End();
+
+    ImGui::PopStyleVar(4);
+    ImGui::PopStyleColor(3);
 }
 
 } // namespace nismara::ui

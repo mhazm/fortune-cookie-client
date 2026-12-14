@@ -14,7 +14,9 @@
 
 #include "json.hpp"
 
+#include "core/companion_gate.hpp"
 #include "core/config_manager.hpp"
+#include "core/logger.hpp"
 #include "core/telemetry_state.hpp"
 
 namespace nismara::core {
@@ -246,14 +248,49 @@ void DiscordRpc::UpdateActivity() {
     const auto acc = TelemetryState::Instance().GetDriverAccount();
     const auto snap = TelemetryState::Instance().GetSnapshot();
 
-    if (!cfg.discord_rpc_enabled || acc.discord_rpc_client_id.empty()) {
+    const bool companion_running = IsCompanionAppRunning();
+    const bool rpc_enabled = cfg.discord_rpc_enabled;
+    const bool has_client_id = !acc.discord_rpc_client_id.empty();
+
+    // Only report a blocked RPC state once it has persisted for a while, so the
+    // normal startup race (RPC thread runs before /me finishes) stays quiet.
+    static auto blocked_since = std::chrono::steady_clock::time_point{};
+    static bool logged_blocked = false;
+    static bool logged_connect_fail = false;
+
+    if (!rpc_enabled || !has_client_id || !companion_running) {
+        const auto now_tp = std::chrono::steady_clock::now();
+        if (blocked_since.time_since_epoch().count() == 0) {
+            blocked_since = now_tp;
+        }
+        const auto blocked_sec =
+            std::chrono::duration_cast<std::chrono::seconds>(now_tp - blocked_since).count();
+
+        if (!logged_blocked && blocked_sec >= 30) {
+            logged_blocked = true;
+            const std::string reason =
+                !rpc_enabled
+                    ? "disabled in Companion settings"
+                    : (!has_client_id
+                           ? "waiting for account sync (client_id not received yet)"
+                           : "Nismara Companion not running");
+            Logger::Instance().Info("RPC", "Discord RPC paused: " + reason);
+        }
         DisconnectPipe(true);
         return;
     }
 
+    blocked_since = {};
+    logged_blocked = false;
+
     if (!ConnectPipe(acc.discord_rpc_client_id)) {
+        if (!logged_connect_fail) {
+            logged_connect_fail = true;
+            Logger::Instance().Warn("RPC", "Discord IPC connect failed (is Discord running?)");
+        }
         return;
     }
+    logged_connect_fail = false;
 
     const bool is_ats = (snap.game_id == "ats" || snap.game_id == "amtrucks");
     const std::string game_short = is_ats ? "ATS" : "ETS2";
@@ -391,6 +428,17 @@ void DiscordRpc::UpdateActivity() {
 
     if (SendFrame(kOpFrame, frame.dump())) {
         DrainPipeInput(0);
+        static bool logged_activity_sent = false;
+        if (!logged_activity_sent) {
+            logged_activity_sent = true;
+            Logger::Instance().Info("RPC", "Discord activity sent (SET_ACTIVITY ok)");
+        }
+    } else {
+        static bool logged_send_fail = false;
+        if (!logged_send_fail) {
+            logged_send_fail = true;
+            Logger::Instance().Warn("RPC", "Failed to send Discord activity frame");
+        }
     }
 }
 

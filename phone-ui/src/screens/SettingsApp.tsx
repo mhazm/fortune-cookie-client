@@ -14,6 +14,8 @@ import {
   AlertTriangle,
   Keyboard,
   Gamepad2,
+  Monitor,
+  Move,
 } from 'lucide-react';
 
 interface Props {
@@ -530,6 +532,106 @@ export const SettingsApp: React.FC<Props> = ({ telemetry, onBack }) => {
                   )}
                 </div>
               </div>
+            </div>
+
+            {/* 1B. KONTROL CEPAT HUD KABIN */}
+            <div
+              style={{
+                backgroundColor: 'var(--surface-card)',
+                borderRadius: 15,
+                border: '1px solid var(--border-subtle)',
+                padding: '12px 13px',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 9,
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <Monitor size={13} style={{ color: '#38bdf8' }} />
+                  <span
+                    style={{
+                      fontSize: 10.5,
+                      fontWeight: 800,
+                      color: '#38bdf8',
+                      letterSpacing: '0.05em',
+                    }}
+                  >
+                    HUD KABIN
+                  </span>
+                </div>
+                <span style={{ fontSize: 10, color: '#94a3b8', fontWeight: 600 }}>
+                  Alt + A
+                </span>
+              </div>
+
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 10,
+                }}
+              >
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ fontSize: 12, fontWeight: 600, color: '#f8fafc' }}>
+                    Tampilkan HUD Kabin
+                  </div>
+                  <div style={{ fontSize: 10, color: '#94a3b8', marginTop: 1 }}>
+                    Info kecepatan, rute, dan status di layar kabin
+                  </div>
+                </div>
+                <button
+                  onClick={() => window.nismara?.toggleCabinHud?.()}
+                  style={{
+                    width: 42,
+                    height: 24,
+                    borderRadius: 999,
+                    border: 'none',
+                    cursor: 'pointer',
+                    padding: 2,
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: telemetry.cabin_hud_enabled !== false ? 'flex-end' : 'flex-start',
+                    backgroundColor:
+                      telemetry.cabin_hud_enabled !== false ? '#0ea5e9' : 'rgba(71, 85, 105, 0.7)',
+                    transition: 'background-color 150ms ease',
+                    flexShrink: 0,
+                  }}
+                >
+                  <span
+                    style={{
+                      width: 20,
+                      height: 20,
+                      borderRadius: '50%',
+                      backgroundColor: '#ffffff',
+                      boxShadow: '0 1px 3px rgba(0,0,0,0.35)',
+                    }}
+                  />
+                </button>
+              </div>
+
+              <button
+                onClick={() => window.nismara?.startCabinHudEdit?.()}
+                style={{
+                  width: '100%',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  gap: 6,
+                  padding: '7px 10px',
+                  borderRadius: 10,
+                  backgroundColor: 'rgba(56, 189, 248, 0.14)',
+                  border: '1px solid rgba(56, 189, 248, 0.35)',
+                  color: '#7dd3fc',
+                  fontSize: 11.5,
+                  fontWeight: 700,
+                  cursor: 'pointer',
+                }}
+              >
+                <Move size={13} />
+                <span>Atur Posisi HUD di Layar</span>
+              </button>
             </div>
 
             {/* 2. AUTENTIKASI & AKUN DRIVER (tablet_gui.cpp:3486-3530) */}

@@ -11,6 +11,8 @@ import { NismaraIdApp } from './screens/NismaraIdApp';
 import { GarageApp } from './screens/GarageApp';
 import { TelemetryApp } from './screens/TelemetryApp';
 import { PenaltyApp } from './screens/PenaltyApp';
+import { RadioApp } from './screens/RadioApp';
+import { StoringApp } from './screens/StoringApp';
 import { SettingsApp } from './screens/SettingsApp';
 import { WallpapersApp } from './screens/WallpapersApp';
 
@@ -42,7 +44,7 @@ function resolveWallpaperStyle(spec: string | undefined, fallbackKey: string): R
 }
 
 export const App: React.FC = () => {
-  const { telemetry, lockPhone, unlockPhone } = useNismaraNative();
+  const { telemetry, lockPhone, unlockPhone, setRadioCommand, sendStoringCommand, startRadioPttCapture, startRadioControllerCapture, cancelRadioPttCapture, resetRadioPtt } = useNismaraNative();
   const [screenState, setScreenState] = useState<PhoneScreenState>('lock');
   const [activeApp, setActiveApp] = useState<PhoneAppId>('dispatch');
   const [localLockSpec, setLocalLockSpec] = useState<string>('preset:ultramarine');
@@ -154,6 +156,24 @@ export const App: React.FC = () => {
             )}
             {activeApp === 'penalty' && (
               <PenaltyApp telemetry={telemetry} onBack={() => setScreenState('home')} />
+            )}
+            {activeApp === 'radio' && (
+              <RadioApp
+                telemetry={telemetry}
+                onBack={() => setScreenState('home')}
+                onRadioCommand={setRadioCommand}
+                onCapturePtt={startRadioPttCapture}
+                onCaptureController={startRadioControllerCapture}
+                onCancelPtt={cancelRadioPttCapture}
+                onResetPtt={resetRadioPtt}
+              />
+            )}
+            {activeApp === 'storing' && (
+              <StoringApp
+                telemetry={telemetry}
+                onBack={() => setScreenState('home')}
+                onStoringCommand={sendStoringCommand}
+              />
             )}
             {activeApp === 'settings' && (
               <SettingsApp telemetry={telemetry} onBack={() => setScreenState('home')} />

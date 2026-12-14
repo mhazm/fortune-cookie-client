@@ -181,10 +181,8 @@ export const GarageApp: React.FC<Props> = ({ telemetry, onBack, onSelectFleet })
     const isThisActive = telemetry.fleet_number === selectedFleet.fleet_number;
     const showPhoto = Boolean(selectedFleet.photo_url && !failedImages[selectedFleet.fleet_number]);
     const statusMeta = getFleetStatusMeta(selectedFleet);
-    const currentOdo =
-      isThisActive && telemetry.odometer > (selectedFleet.odometer || 0)
-        ? telemetry.odometer
-        : selectedFleet.odometer || 0;
+    // Selalu gunakan odometer armada dari database agar target servis berkala konsisten
+    const currentOdo = selectedFleet.odometer || 0;
 
     return (
       <div
@@ -875,7 +873,7 @@ export const GarageApp: React.FC<Props> = ({ telemetry, onBack, onSelectFleet })
                           [{activeFleet.fleet_number}] {activeFleet.brand_name} {activeFleet.model_name}
                         </div>
                         <div className="tabular-nums" style={{ fontSize: 10.5, color: '#94a3b8', marginTop: 2 }}>
-                          Odo: {Math.round(telemetry.odometer || activeFleet.odometer || 0).toLocaleString('id-ID')} km •{' '}
+                          Odo: {Math.round(activeFleet.odometer || 0).toLocaleString('id-ID')} km •{' '}
                           {getFleetStatusMeta(activeFleet).shortLabel}
                         </div>
                       </div>

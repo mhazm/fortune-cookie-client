@@ -1,5 +1,6 @@
 #include "core/api_client.hpp"
 #include "core/client_security.hpp"
+#include "core/companion_gate.hpp"
 #include "core/config_manager.hpp"
 #include "core/discord_rpc.hpp"
 #include "core/local_job_vault.hpp"
@@ -8,7 +9,7 @@
 #include "ui/texture_manager.hpp"
 
 #ifndef NISMARA_VERSION
-#define NISMARA_VERSION "1.0.6-beta"
+#define NISMARA_VERSION "1.0.8-beta"
 #endif
 
 #include <windows.h>
@@ -114,6 +115,36 @@ bool SafeJsonBool(const nlohmann::json& j, const char* key, bool def = false) {
     return def;
 }
 
+std::vector<JobIncidentEvent> DeserializeIncidentsJson(const nlohmann::json& arr) {
+    std::vector<JobIncidentEvent> out;
+    if (!arr.is_array()) return out;
+    for (const auto& item : arr) {
+        if (!item.is_object()) continue;
+        JobIncidentEvent ev{};
+        ev.event_type = SafeJsonString(item, "event_type", "");
+        ev.created_at = SafeJsonString(item, "created_at", "");
+        ev.x = SafeJsonInt32(item, "x", 0);
+        ev.z = SafeJsonInt32(item, "z", 0);
+        if (item.contains("attributes") && item["attributes"].is_object()) {
+            const auto& attrs = item["attributes"];
+            if (ev.event_type == "collision" && attrs.contains("damage") && attrs["damage"].is_object()) {
+                const auto& dmg = attrs["damage"];
+                ev.total_damage_diff = static_cast<float>(SafeJsonDouble(dmg, "totalDamageDifference", 0.0));
+                ev.chassis_damage = static_cast<float>(SafeJsonDouble(dmg, "chassisDamage", 0.0));
+                ev.trailers_damage = static_cast<float>(SafeJsonDouble(dmg, "trailersDamage", 0.0));
+                ev.cargo_damage = static_cast<float>(SafeJsonDouble(dmg, "cargoDamage", 0.0));
+            } else if (ev.event_type == "fined") {
+                ev.offence = SafeJsonString(attrs, "offence", "police_fine");
+                ev.fine_amount = SafeJsonInt64(attrs, "amount", 0);
+            }
+        }
+        if (ev.event_type == "collision" || ev.event_type == "fined") {
+            out.push_back(std::move(ev));
+        }
+    }
+    return out;
+}
+
 nlohmann::json SerializeCoachStops(const std::vector<CoachStopInfo>& stops) {
     nlohmann::json arr = nlohmann::json::array();
     for (const auto& st : stops) {
@@ -214,7 +245,7 @@ std::string ApiClient::GetWallpaperDownloadStatus() const {
 }
 
 void ApiClient::EnqueueTask(std::function<void()> fn) {
-    if (shutting_down_.load() || !fn) {
+    if (shutting_down_.load() || !fn || !IsCompanionAppRunning()) {
         return;
     }
     {
@@ -234,7 +265,7 @@ void ApiClient::EnqueueTask(std::function<void()> fn) {
 }
 
 void ApiClient::EnqueueLiveTask(std::function<void()> fn) {
-    if (shutting_down_.load() || !fn) {
+    if (shutting_down_.load() || !fn || !IsCompanionAppRunning()) {
         return;
     }
     {
@@ -296,7 +327,7 @@ void ApiClient::LiveWorkerLoop() {
 }
 
 void ApiClient::SyncAccountAsync() {
-    if (shutting_down_.load() || is_syncing_.exchange(true)) {
+    if (shutting_down_.load() || !IsCompanionAppRunning() || is_syncing_.exchange(true)) {
         return;
     }
 
@@ -404,7 +435,9 @@ void ApiClient::PostJobStartAsync(const JobStartRequest& req) {
         {"sourceCity", req.source_city},
         {"destinationCity", req.destination_city},
         {"sourceCompany", req.source_company},
+        {"sourceCompanyId", req.source_company_id},
         {"destinationCompany", req.destination_company},
+        {"destinationCompanyId", req.destination_company_id},
         {"cargoId", req.cargo_id},
         {"cargoName", req.cargo_name},
         {"cargoMassTons", req.cargo_mass_tons},
@@ -648,6 +681,8 @@ void ApiClient::PostLiveTelemetryAsync(const LiveTelemetryRequest& req) {
 
     nlohmann::json body = {
         {"gameId", req.game_id},
+        {"mapId", req.map_id},
+        {"mapName", req.map_name},
         {"jobId", req.job_id},
         {"fleetNumber", req.fleet_number},
         {"jobCategory", req.job_category},
@@ -679,6 +714,9 @@ void ApiClient::PostLiveTelemetryAsync(const LiveTelemetryRequest& req) {
 
 void ApiClient::EmergencyFlushCheckpoint() {
     try {
+        if (!IsCompanionAppRunning()) {
+            return;
+        }
         const auto snap = TelemetryState::Instance().GetSnapshot();
         if (!snap.job_active && !LocalJobVault::Instance().HasActiveJob()) {
             return;
@@ -704,7 +742,7 @@ void ApiClient::EmergencyFlushCheckpoint() {
 }
 
 void ApiClient::FlushPendingOutboxAsync() {
-    if (shutting_down_.load() || is_flushing_outbox_.load()) {
+    if (shutting_down_.load() || !IsCompanionAppRunning() || is_flushing_outbox_.load()) {
         return;
     }
     const auto cfg = ConfigManager::Instance().GetConfig();
@@ -811,10 +849,37 @@ void ApiClient::ExecuteOutboxFlushWorker() {
                 break;
             }
 
+            // Direct Client-to-R2 optimization: strip `routePath` out of the HTTP body sent to
+            // `nismara-tracker-server` (`journalProof` HMAC does not hash `routePath`) and hand
+            // the points off to Nismara Companion (`data/pending_routes/<jobId>.nsmroute`) for
+            // gzip compression & direct PUT to Cloudflare R2 after Stage-1 completion succeeds.
+            std::string body_to_send = entry.json_payload;
+            nlohmann::json extracted_route_points = nlohmann::json::array();
+            std::string extracted_game_id = "1";
+            std::string extracted_draft_route_url;
+            {
+                auto body_json = nlohmann::json::parse(entry.json_payload, nullptr, false);
+                if (!body_json.is_discarded() && body_json.is_object()) {
+                    extracted_game_id = SafeJsonString(body_json, "gameId", "1");
+                    extracted_draft_route_url = SafeJsonString(body_json, "draftRouteUrl", "");
+                    const std::string end_ev = SafeJsonString(body_json, "endEvent", "complete");
+                    if (end_ev == "complete" &&
+                        body_json.contains("routePath") &&
+                        body_json["routePath"].is_array() &&
+                        (!body_json["routePath"].empty() || !extracted_draft_route_url.empty())) {
+                        extracted_route_points = std::move(body_json["routePath"]);
+                        body_json.erase("routePath");
+                        body_json["routeUploadMode"] = "direct_r2";
+                        body_json["routePointsCount"] = static_cast<int32_t>(extracted_route_points.size());
+                        body_to_send = body_json.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+                    }
+                }
+            }
+
             const std::wstring headers = security::BuildSignedHeadersW(
                 "POST",
                 endpoint,
-                entry.json_payload,
+                body_to_send,
                 cfg.driver_token,
                 NISMARA_VERSION,
                 {},
@@ -824,9 +889,9 @@ void ApiClient::ExecuteOutboxFlushWorker() {
                 h_request,
                 headers.c_str(),
                 static_cast<DWORD>(headers.size()),
-                const_cast<char*>(entry.json_payload.data()),
-                static_cast<DWORD>(entry.json_payload.size()),
-                static_cast<DWORD>(entry.json_payload.size()),
+                const_cast<char*>(body_to_send.data()),
+                static_cast<DWORD>(body_to_send.size()),
+                static_cast<DWORD>(body_to_send.size()),
                 0);
 
             if (!send_ok || !WinHttpReceiveResponse(h_request, nullptr)) {
@@ -893,6 +958,35 @@ void ApiClient::ExecuteOutboxFlushWorker() {
                         s.active_job_sync_status = "Job #" + job_id + " Canceled (+" + std::to_string(pen) + " Penalty Pts)";
                     });
                 } else {
+                    if (!job_id.empty() && (!extracted_route_points.empty() || !extracted_draft_route_url.empty())) {
+                        try {
+                            const auto comp_data = ConfigManager::Instance().GetCompanionDataDirectory();
+                            if (!comp_data.empty()) {
+                                const auto routes_dir = comp_data / L"pending_routes";
+                                std::error_code ec;
+                                std::filesystem::create_directories(routes_dir, ec);
+                                nlohmann::json route_doc = {
+                                    {"jobId", job_id},
+                                    {"gameId", extracted_game_id},
+                                    {"points", extracted_route_points},
+                                };
+                                if (!extracted_draft_route_url.empty()) {
+                                    route_doc["draftRouteUrl"] = extracted_draft_route_url;
+                                }
+                                const std::string route_text =
+                                    route_doc.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+                                const auto target = routes_dir / (job_id + ".nsmroute");
+                                const auto tmp = routes_dir / (job_id + ".nsmroute.tmp");
+                                {
+                                    std::ofstream rf(tmp, std::ios::out | std::ios::trunc | std::ios::binary);
+                                    if (rf.is_open()) {
+                                        rf.write(route_text.data(), static_cast<std::streamsize>(route_text.size()));
+                                    }
+                                }
+                                MoveFileExW(tmp.wstring().c_str(), target.wstring().c_str(), MOVEFILE_REPLACE_EXISTING);
+                            }
+                        } catch (...) {}
+                    }
                     const std::string game_mode = SafeJsonString(data, "gameMode", "sp");
                     const int32_t dist_km = SafeJsonInt32(data, "distanceKm", 0);
                     const int32_t rev_nc = SafeJsonInt32(data, "revenue", 0);
@@ -1396,21 +1490,54 @@ void ApiClient::ExecuteJobPostWorker(
         const bool resumed = SafeJsonBool(data, "resumed", false);
         const bool hc_start_ok = SafeJsonBool(data, "isHardcoreEligibleAtStart", true);
         const std::string hc_reason = SafeJsonString(data, "hardcoreDisqualifyReason", "");
+        const std::string draft_route_url = SafeJsonString(data, "draftRouteUrl", "");
 
         Logger::Instance().Info(
             "API",
             std::string("Job ") + (resumed ? "resumed" : "started") + " #" + job_id +
                 " (hcStart=" + (hc_start_ok ? "OK" : "NO") +
-                (hc_reason.empty() ? "" : ", reason=" + hc_reason) + ")");
+                (hc_reason.empty() ? "" : ", reason=" + hc_reason) +
+                (draft_route_url.empty() ? "" : ", draftRoute=yes") + ")");
 
         LocalJobVault::Instance().UpdateServerJobId(job_id, cfg.driver_token);
+        if (resumed && !draft_route_url.empty()) {
+            LocalJobVault::Instance().MarkCloudResumedDraftUrl(job_id, draft_route_url, cfg.driver_token);
+        }
 
         TelemetryState::Instance().Write([&](TelemetrySnapshot& s) {
             s.is_offline_mode = false;
             s.active_job_db_id = job_id;
             s.active_job_locked_price = locked_price;
             s.active_job_is_special = is_special;
+            if (data.contains("companyReputation") && data["companyReputation"].is_object()) {
+                const auto& cr = data["companyReputation"];
+                s.company_rep_available = true;
+                s.company_rep_score = SafeJsonDouble(cr, "effectiveScore", 0.0);
+                s.company_rep_tier = SafeJsonInt32(cr, "tier", 1);
+                s.company_rep_tier_label = SafeJsonString(cr, "tierLabel", "Mitra Baru");
+                s.company_rep_bonus_pct = SafeJsonDouble(cr, "potentialBonusPct", 0.0);
+                if (cr.contains("source") && cr["source"].is_object()) {
+                    s.company_rep_source_name = SafeJsonString(cr["source"], "name", "");
+                    s.company_rep_source_score = SafeJsonDouble(cr["source"], "score", 0.0);
+                } else {
+                    s.company_rep_source_name.clear();
+                    s.company_rep_source_score = 0.0;
+                }
+                if (cr.contains("destination") && cr["destination"].is_object()) {
+                    s.company_rep_dest_name = SafeJsonString(cr["destination"], "name", "");
+                    s.company_rep_dest_score = SafeJsonDouble(cr["destination"], "score", 0.0);
+                } else {
+                    s.company_rep_dest_name.clear();
+                    s.company_rep_dest_score = 0.0;
+                }
+            }
             s.active_job_sync_status = (resumed ? "Resumed Job #" : "Recording Job #") + job_id;
+            if (resumed) {
+                s.active_job_resumed_from_cloud = true;
+                if (!draft_route_url.empty()) {
+                    s.active_job_draft_route_url = draft_route_url;
+                }
+            }
             s.hardcore_eligible_at_start = hc_start_ok;
             if (!hc_start_ok) {
                 s.hardcore_disqualified = true;
@@ -1421,12 +1548,17 @@ void ApiClient::ExecuteJobPostWorker(
 
             if (resumed && data.contains("checkpoint") && data["checkpoint"].is_object()) {
                 const auto& cp = data["checkpoint"];
-                s.job_resumed_driven_distance_km = static_cast<float>(SafeJsonDouble(cp, "drivenDistanceKm", 0.0));
-                s.job_fuel_consumed_liters = static_cast<float>(SafeJsonDouble(cp, "fuelUsedLiters", 0.0));
-                s.job_max_speed_kmh = static_cast<float>(SafeJsonDouble(cp, "maxSpeedKmh", 0.0));
-                s.job_accum_vehicle_damage = static_cast<float>(SafeJsonDouble(cp, "accumVehicleDamage", 0.0));
-                s.job_accum_trailer_damage = static_cast<float>(SafeJsonDouble(cp, "accumTrailerDamage", 0.0));
-                s.job_accum_cargo_damage = static_cast<float>(SafeJsonDouble(cp, "accumCargoDamage", 0.0));
+                const float cp_dist = static_cast<float>(SafeJsonDouble(cp, "drivenDistanceKm", 0.0));
+                if (cp_dist > s.job_driven_distance_km) {
+                    s.job_resumed_driven_distance_km = cp_dist;
+                    s.job_driven_distance_km = cp_dist;
+                    s.job_session_start_odometer_km = s.odometer_km;
+                }
+                s.job_fuel_consumed_liters = std::max(s.job_fuel_consumed_liters, static_cast<float>(SafeJsonDouble(cp, "fuelUsedLiters", 0.0)));
+                s.job_max_speed_kmh = std::max(s.job_max_speed_kmh, static_cast<float>(SafeJsonDouble(cp, "maxSpeedKmh", 0.0)));
+                s.job_accum_vehicle_damage = std::max(s.job_accum_vehicle_damage, static_cast<float>(SafeJsonDouble(cp, "accumVehicleDamage", 0.0)));
+                s.job_accum_trailer_damage = std::max(s.job_accum_trailer_damage, static_cast<float>(SafeJsonDouble(cp, "accumTrailerDamage", 0.0)));
+                s.job_accum_cargo_damage = std::max(s.job_accum_cargo_damage, static_cast<float>(SafeJsonDouble(cp, "accumCargoDamage", 0.0)));
 
                 const std::string cp_cat = SafeJsonString(cp, "jobCategory", SafeJsonString(data, "jobCategory", ""));
                 if (!cp_cat.empty()) {
@@ -1438,7 +1570,7 @@ void ApiClient::ExecuteJobPostWorker(
                     s.coach_stops = DeserializeCoachStops(data["stops"]);
                 }
                 if (cp.contains("currentStage")) {
-                    s.coach_current_stage = static_cast<uint32_t>(std::max(0, SafeJsonInt32(cp, "currentStage", 0)));
+                    s.coach_current_stage = std::max(s.coach_current_stage, static_cast<uint32_t>(std::max(0, SafeJsonInt32(cp, "currentStage", 0))));
                 }
                 if (cp.contains("passengerSatisfaction")) {
                     const float sat_pct = static_cast<float>(SafeJsonDouble(cp, "passengerSatisfaction", 100.0));
@@ -1446,44 +1578,44 @@ void ApiClient::ExecuteJobPostWorker(
                 }
                 if (cp.contains("minPassengerSatisfaction")) {
                     const float min_sat_pct = static_cast<float>(SafeJsonDouble(cp, "minPassengerSatisfaction", 100.0));
-                    s.coach_min_satisfaction = std::clamp(min_sat_pct / 100.0f, 0.0f, 1.0f);
+                    s.coach_min_satisfaction = std::min(s.coach_min_satisfaction, std::clamp(min_sat_pct / 100.0f, 0.0f, 1.0f));
                 }
                 if (cp.contains("averageSpeedKmh")) {
                     s.job_average_speed_kmh = static_cast<float>(SafeJsonDouble(cp, "averageSpeedKmh", 0.0));
                 }
                 if (cp.contains("speedCompliance") && cp["speedCompliance"].is_object()) {
                     const auto& sc = cp["speedCompliance"];
-                    s.sustained_race_miles = SafeJsonBool(sc, "sustainedRaceMiles", false);
-                    s.sustained_invalid_stats = SafeJsonBool(sc, "sustainedInvalidStats", false);
-                    s.max_continuous_overspeed_sec = static_cast<float>(SafeJsonDouble(sc, "maxContinuousOverspeedSec", 0.0));
-                    s.max_continuous_invalid_sec = static_cast<float>(SafeJsonDouble(sc, "maxContinuousInvalidSec", 0.0));
+                    s.sustained_race_miles = s.sustained_race_miles || SafeJsonBool(sc, "sustainedRaceMiles", false);
+                    s.sustained_invalid_stats = s.sustained_invalid_stats || SafeJsonBool(sc, "sustainedInvalidStats", false);
+                    s.max_continuous_overspeed_sec = std::max(s.max_continuous_overspeed_sec, static_cast<float>(SafeJsonDouble(sc, "maxRaceStreakSec", SafeJsonDouble(sc, "maxContinuousOverspeedSec", 0.0))));
+                    s.max_continuous_invalid_sec = std::max(s.max_continuous_invalid_sec, static_cast<float>(SafeJsonDouble(sc, "maxInvalidStreakSec", SafeJsonDouble(sc, "maxContinuousInvalidSec", 0.0))));
                 }
                 if (cp.contains("comfort") && cp["comfort"].is_object()) {
                     const auto& cf = cp["comfort"];
-                    s.comfort_score = static_cast<float>(SafeJsonDouble(cf, "comfortScore", 100.0));
-                    s.max_lateral_g = static_cast<float>(SafeJsonDouble(cf, "maxLateralG", 0.0));
-                    s.max_braking_g = static_cast<float>(SafeJsonDouble(cf, "maxBrakingG", 0.0));
-                    s.harsh_braking_count = SafeJsonInt32(cf, "harshBrakingCount", 0);
-                    s.sharp_turn_count = SafeJsonInt32(cf, "sharpTurnCount", 0);
-                    s.hard_accel_count = SafeJsonInt32(cf, "hardAccelCount", 0);
+                    s.comfort_score = std::min(s.comfort_score, static_cast<float>(SafeJsonDouble(cf, "comfortScore", 100.0)));
+                    s.max_lateral_g = std::max(s.max_lateral_g, static_cast<float>(SafeJsonDouble(cf, "maxLateralG", 0.0)));
+                    s.max_braking_g = std::max(s.max_braking_g, static_cast<float>(SafeJsonDouble(cf, "maxBrakingG", 0.0)));
+                    s.harsh_braking_count = std::max(s.harsh_braking_count, SafeJsonInt32(cf, "harshBrakingCount", 0));
+                    s.sharp_turn_count = std::max(s.sharp_turn_count, SafeJsonInt32(cf, "sharpTurnCount", 0));
+                    s.hard_accel_count = std::max(s.hard_accel_count, SafeJsonInt32(cf, "hardAccelCount", 0));
                 }
 
                 if (SafeJsonBool(cp, "hardcoreDisqualified", false)) {
                     s.hardcore_disqualified = true;
                     s.hardcore_disqualify_reason = SafeJsonString(cp, "hardcoreDisqualifyReason", "Disqualified in previous session");
                 }
-                if (cp.contains("fines") && cp["fines"].is_array()) {
-                    s.job_fines.clear();
+                if (cp.contains("fines") && cp["fines"].is_array() && s.job_fines.empty()) {
                     for (const auto& item : cp["fines"]) {
                         if (item.is_object()) {
                             std::string off = SafeJsonString(item, "offence", "unknown");
                             int64_t amt = SafeJsonInt64(item, "amount", 0);
-                            s.job_fines.emplace_back(off, amt);
+                            if (amt > 0) s.job_fines.emplace_back(off, amt);
                         }
                     }
                 }
-                s.job_session_start_odometer_km = s.odometer_km;
-                s.job_driven_distance_km = s.job_resumed_driven_distance_km;
+                if (cp.contains("incidents") && cp["incidents"].is_array() && s.job_incidents.empty()) {
+                    s.job_incidents = DeserializeIncidentsJson(cp["incidents"]);
+                }
             }
         });
     } else if (event_kind == "complete") {
@@ -2242,94 +2374,150 @@ void ApiClient::ExecuteSyncWorker(
                 acc.fleets.push_back(std::move(fv));
             }
         }
+
+        if (drv.contains("storing") && drv["storing"].is_object()) {
+            const auto& st = drv["storing"];
+            acc.storing_can_access = SafeJsonBool(st, "canAccess", false);
+            acc.storing_tier = SafeJsonString(st, "tier", "none");
+            acc.storing_open_count = SafeJsonInt32(st, "openOrdersCount", 0);
+            acc.storing_has_active = SafeJsonBool(st, "hasActiveOrder", false);
+        } else {
+            acc.storing_can_access = false;
+            acc.storing_tier = "none";
+            acc.storing_open_count = 0;
+            acc.storing_has_active = false;
+        }
     });
 
+    // Store cloud ongoing job candidate for Hybrid Warnet / Multi-PC Cloud Resume
+    // (hydrated strictly when SCS SDK confirms the matching contract in the loaded save!)
+    CloudOngoingJobResume cloud_oj{};
     if (drv.contains("ongoingJob") && drv["ongoingJob"].is_object()) {
         const auto& oj = drv["ongoingJob"];
         const std::string oj_id = SafeJsonString(oj, "jobId", "");
-        const double oj_price = SafeJsonDouble(oj, "lockedCargoPrice", 1.5);
-        const bool oj_special = SafeJsonBool(oj, "isSpecialContract", false);
-        const std::string oj_src = SafeJsonString(oj, "sourceCity", "");
-        const std::string oj_dst = SafeJsonString(oj, "destinationCity", "");
-        const std::string oj_cargo = SafeJsonString(oj, "cargoName", "");
-        const std::string oj_cat = SafeJsonString(oj, "jobCategory", "");
-        const int32_t oj_pax = SafeJsonInt32(oj, "totalPassengers", 0);
         if (!oj_id.empty()) {
-            TelemetryState::Instance().Write([&](TelemetrySnapshot& s) {
-                s.active_job_db_id = oj_id;
-                s.active_job_locked_price = oj_price;
-                s.active_job_is_special = oj_special;
-                s.active_job_sync_status = "Resumed Job #" + oj_id;
-                s.job_active = true;
-                if (!oj_cat.empty()) s.job_category = oj_cat;
-                if (oj_pax > 0) s.coach_total_passengers = static_cast<uint32_t>(oj_pax);
-                if (oj.contains("stops") && oj["stops"].is_array() && !oj["stops"].empty() && s.coach_stops.empty()) {
-                    s.coach_stops = DeserializeCoachStops(oj["stops"]);
-                    s.coach_stages_count = (s.coach_stops.size() > 1) ? static_cast<uint32_t>(s.coach_stops.size() - 1) : 0;
+            cloud_oj.valid = true;
+            cloud_oj.job_id = oj_id;
+            cloud_oj.client_job_uuid = SafeJsonString(oj, "clientJobUuid", "");
+            cloud_oj.game_id = SafeJsonString(oj, "gameId", "1");
+            cloud_oj.job_category = SafeJsonString(oj, "jobCategory", "truck");
+            cloud_oj.source_city = SafeJsonString(oj, "sourceCity", "");
+            cloud_oj.destination_city = SafeJsonString(oj, "destinationCity", "");
+            cloud_oj.cargo_id = SafeJsonString(oj, "cargoId", "");
+            cloud_oj.cargo_name = SafeJsonString(oj, "cargoName", "");
+            cloud_oj.planned_distance_km = static_cast<uint32_t>(std::max(0, SafeJsonInt32(oj, "plannedDistanceKm", 0)));
+            cloud_oj.locked_cargo_price = SafeJsonDouble(oj, "lockedCargoPrice", 1.5);
+            cloud_oj.is_special_contract = SafeJsonBool(oj, "isSpecialContract", false);
+            if (oj.contains("companyReputation") && oj["companyReputation"].is_object()) {
+                const auto& cr = oj["companyReputation"];
+                cloud_oj.company_rep_available = true;
+                cloud_oj.company_rep_score = SafeJsonDouble(cr, "effectiveScore", 0.0);
+                cloud_oj.company_rep_tier = SafeJsonInt32(cr, "tier", 1);
+                cloud_oj.company_rep_tier_label = SafeJsonString(cr, "tierLabel", "Mitra Baru");
+                cloud_oj.company_rep_bonus_pct = SafeJsonDouble(cr, "potentialBonusPct", 0.0);
+                if (cr.contains("source") && cr["source"].is_object()) {
+                    cloud_oj.company_rep_source_name = SafeJsonString(cr["source"], "name", "");
+                    cloud_oj.company_rep_source_score = SafeJsonDouble(cr["source"], "score", 0.0);
                 }
-                if (!oj_src.empty()) s.origin_city = oj_src;
-                if (!oj_dst.empty()) s.destination_city = oj_dst;
-                if (!oj_cargo.empty()) s.cargo_name = oj_cargo;
+                if (cr.contains("destination") && cr["destination"].is_object()) {
+                    cloud_oj.company_rep_dest_name = SafeJsonString(cr["destination"], "name", "");
+                    cloud_oj.company_rep_dest_score = SafeJsonDouble(cr["destination"], "score", 0.0);
+                }
+            }
+            cloud_oj.started_at_sec = SafeJsonInt64(oj, "startedAtSec", 0);
+            cloud_oj.draft_route_url = SafeJsonString(oj, "draftRouteUrl", "");
+            cloud_oj.draft_route_points_count = SafeJsonInt32(oj, "draftRoutePointsCount", 0);
+            cloud_oj.hardcore_eligible_at_start = SafeJsonBool(oj, "isHardcoreEligibleAtStart", true);
+            cloud_oj.hardcore_disqualified = SafeJsonBool(oj, "hardcoreDisqualified", false);
+            cloud_oj.hardcore_disqualify_reason = SafeJsonString(oj, "hardcoreDisqualifyReason", "");
+            cloud_oj.coach_total_passengers = static_cast<uint32_t>(std::max(0, SafeJsonInt32(oj, "totalPassengers", 0)));
+            if (oj.contains("stops") && oj["stops"].is_array() && !oj["stops"].empty()) {
+                cloud_oj.coach_stops = DeserializeCoachStops(oj["stops"]);
+            }
 
-                if (oj.contains("checkpoint") && oj["checkpoint"].is_object()) {
-                    const auto& cp = oj["checkpoint"];
-                    s.job_resumed_driven_distance_km = static_cast<float>(SafeJsonDouble(cp, "drivenDistanceKm", 0.0));
-                    s.job_fuel_consumed_liters = static_cast<float>(SafeJsonDouble(cp, "fuelUsedLiters", 0.0));
-                    s.job_max_speed_kmh = static_cast<float>(SafeJsonDouble(cp, "maxSpeedKmh", 0.0));
-                    s.job_accum_vehicle_damage = static_cast<float>(SafeJsonDouble(cp, "accumVehicleDamage", 0.0));
-                    s.job_accum_trailer_damage = static_cast<float>(SafeJsonDouble(cp, "accumTrailerDamage", 0.0));
-                    s.job_accum_cargo_damage = static_cast<float>(SafeJsonDouble(cp, "accumCargoDamage", 0.0));
-                    if (cp.contains("stops") && cp["stops"].is_array() && !cp["stops"].empty()) {
-                        s.coach_stops = DeserializeCoachStops(cp["stops"]);
-                    }
-                    if (cp.contains("currentStage")) {
-                        s.coach_current_stage = static_cast<uint32_t>(std::max(0, SafeJsonInt32(cp, "currentStage", 0)));
-                    }
-                    if (cp.contains("passengerSatisfaction")) {
-                        s.coach_satisfaction = std::clamp(static_cast<float>(SafeJsonDouble(cp, "passengerSatisfaction", 100.0)) / 100.0f, 0.0f, 1.0f);
-                    }
-                    if (cp.contains("minPassengerSatisfaction")) {
-                        s.coach_min_satisfaction = std::clamp(static_cast<float>(SafeJsonDouble(cp, "minPassengerSatisfaction", 100.0)) / 100.0f, 0.0f, 1.0f);
-                    }
-                    if (cp.contains("averageSpeedKmh")) {
-                        s.job_average_speed_kmh = static_cast<float>(SafeJsonDouble(cp, "averageSpeedKmh", 0.0));
-                    }
-                    if (cp.contains("speedCompliance") && cp["speedCompliance"].is_object()) {
-                        const auto& sc = cp["speedCompliance"];
-                        s.sustained_race_miles = SafeJsonBool(sc, "sustainedRaceMiles", false);
-                        s.sustained_invalid_stats = SafeJsonBool(sc, "sustainedInvalidStats", false);
-                        s.max_continuous_overspeed_sec = static_cast<float>(SafeJsonDouble(sc, "maxContinuousOverspeedSec", 0.0));
-                        s.max_continuous_invalid_sec = static_cast<float>(SafeJsonDouble(sc, "maxContinuousInvalidSec", 0.0));
-                    }
-                    if (cp.contains("comfort") && cp["comfort"].is_object()) {
-                        const auto& cf = cp["comfort"];
-                        s.comfort_score = static_cast<float>(SafeJsonDouble(cf, "comfortScore", 100.0));
-                        s.max_lateral_g = static_cast<float>(SafeJsonDouble(cf, "maxLateralG", 0.0));
-                        s.max_braking_g = static_cast<float>(SafeJsonDouble(cf, "maxBrakingG", 0.0));
-                        s.harsh_braking_count = SafeJsonInt32(cf, "harshBrakingCount", 0);
-                        s.sharp_turn_count = SafeJsonInt32(cf, "sharpTurnCount", 0);
-                        s.hard_accel_count = SafeJsonInt32(cf, "hardAccelCount", 0);
-                    }
-                    if (SafeJsonBool(cp, "hardcoreDisqualified", false)) {
-                        s.hardcore_disqualified = true;
-                        s.hardcore_disqualify_reason = SafeJsonString(cp, "hardcoreDisqualifyReason", "Disqualified in previous session");
-                    }
-                    if (cp.contains("fines") && cp["fines"].is_array()) {
-                        s.job_fines.clear();
-                        for (const auto& item : cp["fines"]) {
-                            if (item.is_object()) {
-                                std::string off = SafeJsonString(item, "offence", "unknown");
-                                int64_t amt = SafeJsonInt64(item, "amount", 0);
-                                s.job_fines.emplace_back(off, amt);
-                            }
+            if (oj.contains("checkpoint") && oj["checkpoint"].is_object()) {
+                const auto& cp = oj["checkpoint"];
+                cloud_oj.has_checkpoint = true;
+                cloud_oj.driven_distance_km = SafeJsonDouble(cp, "drivenDistanceKm", 0.0);
+                cloud_oj.fuel_used_liters = SafeJsonDouble(cp, "fuelUsedLiters", 0.0);
+                cloud_oj.max_speed_kmh = static_cast<float>(SafeJsonDouble(cp, "maxSpeedKmh", 0.0));
+                cloud_oj.average_speed_kmh = static_cast<float>(SafeJsonDouble(cp, "averageSpeedKmh", 0.0));
+                cloud_oj.accum_vehicle_damage = static_cast<float>(SafeJsonDouble(cp, "accumVehicleDamage", 0.0));
+                cloud_oj.accum_trailer_damage = static_cast<float>(SafeJsonDouble(cp, "accumTrailerDamage", 0.0));
+                cloud_oj.accum_cargo_damage = static_cast<float>(SafeJsonDouble(cp, "accumCargoDamage", 0.0));
+                cloud_oj.duration_seconds = SafeJsonInt64(cp, "durationSeconds", 0);
+                const int64_t cp_started = SafeJsonInt64(cp, "startedAtSec", 0);
+                if (cp_started >= 1700000000) {
+                    cloud_oj.started_at_sec = cp_started;
+                }
+                if (cp.contains("stops") && cp["stops"].is_array() && !cp["stops"].empty()) {
+                    cloud_oj.coach_stops = DeserializeCoachStops(cp["stops"]);
+                }
+                if (cp.contains("currentStage")) {
+                    cloud_oj.coach_current_stage = static_cast<uint32_t>(std::max(0, SafeJsonInt32(cp, "currentStage", 0)));
+                }
+                if (cp.contains("passengerSatisfaction")) {
+                    cloud_oj.coach_satisfaction = std::clamp(static_cast<float>(SafeJsonDouble(cp, "passengerSatisfaction", 100.0)) / 100.0f, 0.0f, 1.0f);
+                }
+                if (cp.contains("minPassengerSatisfaction")) {
+                    cloud_oj.coach_min_satisfaction = std::clamp(static_cast<float>(SafeJsonDouble(cp, "minPassengerSatisfaction", 100.0)) / 100.0f, 0.0f, 1.0f);
+                }
+                if (cp.contains("speedCompliance") && cp["speedCompliance"].is_object()) {
+                    const auto& sc = cp["speedCompliance"];
+                    cloud_oj.sustained_race_miles = SafeJsonBool(sc, "sustainedRaceMiles", false);
+                    cloud_oj.sustained_invalid_stats = SafeJsonBool(sc, "sustainedInvalidStats", false);
+                    cloud_oj.max_continuous_overspeed_sec = static_cast<float>(SafeJsonDouble(sc, "maxRaceStreakSec", SafeJsonDouble(sc, "maxContinuousOverspeedSec", 0.0)));
+                    cloud_oj.max_continuous_invalid_sec = static_cast<float>(SafeJsonDouble(sc, "maxInvalidStreakSec", SafeJsonDouble(sc, "maxContinuousInvalidSec", 0.0)));
+                }
+                if (cp.contains("comfort") && cp["comfort"].is_object()) {
+                    const auto& cf = cp["comfort"];
+                    cloud_oj.comfort_score = static_cast<float>(SafeJsonDouble(cf, "comfortScore", 100.0));
+                    cloud_oj.max_lateral_g = static_cast<float>(SafeJsonDouble(cf, "maxLateralG", 0.0));
+                    cloud_oj.max_braking_g = static_cast<float>(SafeJsonDouble(cf, "maxBrakingG", 0.0));
+                    cloud_oj.harsh_braking_count = SafeJsonInt32(cf, "harshBrakingCount", 0);
+                    cloud_oj.sharp_turn_count = SafeJsonInt32(cf, "sharpTurnCount", 0);
+                    cloud_oj.hard_accel_count = SafeJsonInt32(cf, "hardAccelCount", 0);
+                }
+                if (SafeJsonBool(cp, "hardcoreDisqualified", false)) {
+                    cloud_oj.hardcore_disqualified = true;
+                    const std::string cp_hc_r = SafeJsonString(cp, "hardcoreDisqualifyReason", "");
+                    if (!cp_hc_r.empty()) cloud_oj.hardcore_disqualify_reason = cp_hc_r;
+                }
+                if (cp.contains("fines") && cp["fines"].is_array()) {
+                    for (const auto& item : cp["fines"]) {
+                        if (item.is_object()) {
+                            std::string off = SafeJsonString(item, "offence", "police_fine");
+                            int64_t amt = SafeJsonInt64(item, "amount", 0);
+                            if (amt > 0) cloud_oj.fines.emplace_back(off, amt);
                         }
                     }
-                    s.job_session_start_odometer_km = s.odometer_km;
-                    s.job_driven_distance_km = s.job_resumed_driven_distance_km;
                 }
-            });
+                if (cp.contains("incidents") && cp["incidents"].is_array()) {
+                    cloud_oj.incidents = DeserializeIncidentsJson(cp["incidents"]);
+                }
+            }
         }
     }
+
+    TelemetryState::Instance().Write([&cloud_oj](TelemetrySnapshot& s) {
+        s.cloud_ongoing_job = cloud_oj;
+        if (s.job_active && cloud_oj.valid && s.active_job_db_id == cloud_oj.job_id) {
+            if (!cloud_oj.draft_route_url.empty() && s.active_job_draft_route_url.empty()) {
+                s.active_job_draft_route_url = cloud_oj.draft_route_url;
+            }
+            if (cloud_oj.company_rep_available && !s.company_rep_available) {
+                s.company_rep_available = true;
+                s.company_rep_score = cloud_oj.company_rep_score;
+                s.company_rep_tier = cloud_oj.company_rep_tier;
+                s.company_rep_tier_label = cloud_oj.company_rep_tier_label;
+                s.company_rep_bonus_pct = cloud_oj.company_rep_bonus_pct;
+                s.company_rep_source_name = cloud_oj.company_rep_source_name;
+                s.company_rep_source_score = cloud_oj.company_rep_source_score;
+                s.company_rep_dest_name = cloud_oj.company_rep_dest_name;
+                s.company_rep_dest_score = cloud_oj.company_rep_dest_score;
+            }
+        }
+    });
 
     // Immediately match the driver's synced fleets against the currently driven in-game vehicle
     TelemetryState::Instance().MatchActiveFleet();

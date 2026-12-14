@@ -1,6 +1,8 @@
 #include "hooks/dx11_hook.hpp"
 #include "hooks/wndproc_hook.hpp"
+#include "core/companion_gate.hpp"
 #include "core/logger.hpp"
+#include "ui/cabin_hud.hpp"
 #include "ui/tablet_gui.hpp"
 #include "ui/texture_manager.hpp"
 #include "ui/web_surface_bridge.hpp"
@@ -165,6 +167,11 @@ inline bool SafeCheckMouseCaps(IDirectInputDevice8W* device, DIDEVCAPS* caps) {
     }
 }
 
+inline bool IsAnyInteractiveOverlayOpen() {
+    return nismara::ui::TabletGui::Instance().IsVisible() ||
+           nismara::ui::CabinHud::Instance().IsEditMode();
+}
+
 } // namespace
 
 void Dx11Hook::OnDeviceChange() {
@@ -175,8 +182,9 @@ void Dx11Hook::OnDeviceChange() {
         non_mouse_devices_[i].store(nullptr);
     }
 
-    if (nismara::ui::TabletGui::Instance().IsVisible()) {
+    if (nismara::ui::TabletGui::Instance().IsVisible() || nismara::ui::CabinHud::Instance().IsEditMode()) {
         nismara::ui::TabletGui::Instance().SetVisible(false);
+        nismara::ui::CabinHud::Instance().SetEditMode(false);
         last_frame_visible_ = false;
         if (original_clip_cursor_ != nullptr) {
             SafeCallClipCursor(original_clip_cursor_, nullptr);
@@ -577,6 +585,10 @@ void Dx11Hook::CreateRenderTarget(IDXGISwapChain* swap_chain) {
     ID3D11Texture2D* back_buffer = nullptr;
     if (SUCCEEDED(swap_chain->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&back_buffer))) &&
         back_buffer != nullptr) {
+        D3D11_TEXTURE2D_DESC bb_desc = {};
+        back_buffer->GetDesc(&bb_desc);
+        bb_width_ = bb_desc.Width;
+        bb_height_ = bb_desc.Height;
         device_->CreateRenderTargetView(back_buffer, nullptr, &main_rtv_);
         back_buffer->Release();
     }
@@ -598,6 +610,8 @@ void Dx11Hook::CleanupRenderTarget() {
         main_rtv_->Release();
         main_rtv_ = nullptr;
     }
+    bb_width_ = 0;
+    bb_height_ = 0;
 }
 
 void Dx11Hook::InitializeImGui(IDXGISwapChain* swap_chain) {
@@ -637,7 +651,7 @@ void Dx11Hook::InitializeImGui(IDXGISwapChain* swap_chain) {
 
 BOOL WINAPI Dx11Hook::HookedSetCursorPos(int x, int y) {
     auto& self = Dx11Hook::Instance();
-    if (!self.shutting_down_.load() && nismara::ui::TabletGui::Instance().IsVisible()) {
+    if (!self.shutting_down_.load() && IsAnyInteractiveOverlayOpen()) {
         // Prevent the game from resetting the OS cursor back to the center of the window
         return TRUE;
     }
@@ -649,8 +663,8 @@ BOOL WINAPI Dx11Hook::HookedSetCursorPos(int x, int y) {
 
 BOOL WINAPI Dx11Hook::HookedClipCursor(const RECT* rect) {
     auto& self = Dx11Hook::Instance();
-    if (!self.shutting_down_.load() && nismara::ui::TabletGui::Instance().IsVisible()) {
-        // Keep cursor unclipped while tablet overlay is open
+    if (!self.shutting_down_.load() && IsAnyInteractiveOverlayOpen()) {
+        // Keep cursor unclipped while tablet overlay or HUD edit mode is open
         if (self.original_clip_cursor_ != nullptr) {
             SafeCallClipCursor(self.original_clip_cursor_, nullptr);
         }
@@ -666,7 +680,7 @@ HRESULT STDMETHODCALLTYPE Dx11Hook::HookedDIAcquire(IDirectInputDevice8W* device
     auto& self = Dx11Hook::Instance();
     if (!self.shutting_down_.load() &&
         (GetTickCount64() - self.last_device_change_tick_.load() >= 2000ULL) &&
-        nismara::ui::TabletGui::Instance().IsVisible() &&
+        IsAnyInteractiveOverlayOpen() &&
         IsMouseDevice(device)) {
         return DI_OK;
     }
@@ -692,7 +706,7 @@ HRESULT STDMETHODCALLTYPE Dx11Hook::HookedDIGetDeviceState(
         }
 
         if (is_mouse_format) {
-            if (nismara::ui::TabletGui::Instance().IsVisible()) {
+            if (IsAnyInteractiveOverlayOpen()) {
                 if (!self.mouse_unacquired_for_overlay_.exchange(true) && self.original_di_unacquire_ != nullptr) {
                     SafeCallDIUnacquire(self.original_di_unacquire_, device);
                 }
@@ -721,7 +735,7 @@ HRESULT STDMETHODCALLTYPE Dx11Hook::HookedDIGetDeviceData(
     LPDWORD pdw_in_out,
     DWORD dw_flags) {
     auto& self = Dx11Hook::Instance();
-    const bool overlay_visible = nismara::ui::TabletGui::Instance().IsVisible();
+    const bool overlay_visible = IsAnyInteractiveOverlayOpen();
     const bool needs_reacquire = self.mouse_unacquired_for_overlay_.load();
 
     // Fast path: when phone is closed and mouse doesn't need re-acquire, pass straight through
@@ -775,50 +789,91 @@ HRESULT STDMETHODCALLTYPE Dx11Hook::HookedPresent(IDXGISwapChain* swap_chain, UI
 
     try {
         if (!self.imgui_initialized_.load()) {
+            // Stay completely inert while Nismara Companion is not running
+            if (!nismara::core::IsCompanionAppRunning()) {
+                return SafeCallPresent(self.original_present_, swap_chain, sync_interval, flags);
+            }
             self.InitializeImGui(swap_chain);
         }
 
         if (self.imgui_initialized_.load() && self.context_ != nullptr) {
-            // Safety Guard: Strictly restrict phone overlay to active truck cabin driving sessions.
-            // Disallowed in Main Menu, Loading Screens, or when Paused.
-            const bool can_render = nismara::core::TelemetryState::Instance().IsInCabinDrivingSession();
-            if (!can_render && nismara::ui::TabletGui::Instance().IsVisible()) {
-                nismara::ui::TabletGui::Instance().SetVisible(false);
-            }
-
-            const bool tablet_visible = nismara::ui::TabletGui::Instance().IsVisible() && can_render;
-            if (tablet_visible != self.last_frame_visible_) {
-                self.last_frame_visible_ = tablet_visible;
-                self.OnOverlayVisibilityChanged(tablet_visible);
-                if (!tablet_visible) {
-                    // Immediately release swapchain backbuffer reference when overlay is closed
-                    self.CleanupRenderTarget();
+            // Safety Guard: Strictly restrict phone overlay to active truck cabin driving sessions
+            // AND require Nismara Companion to remain running.
+            const bool was_visible = nismara::ui::TabletGui::Instance().IsVisible();
+            const bool was_hud_edit = nismara::ui::CabinHud::Instance().IsEditMode();
+            const bool companion_running = nismara::core::IsCompanionAppRunning();
+            const bool can_render =
+                nismara::core::TelemetryState::Instance().IsInCabinDrivingSession() &&
+                companion_running;
+            if (!can_render) {
+                if (was_visible) {
+                    nismara::ui::TabletGui::Instance().SetVisible(false);
+                }
+                if (was_hud_edit) {
+                    nismara::ui::CabinHud::Instance().SetEditMode(false);
                 }
             }
 
-            if (tablet_visible) {
+            const bool tablet_visible = nismara::ui::TabletGui::Instance().IsVisible() && can_render;
+            const bool hud_edit_mode = nismara::ui::CabinHud::Instance().IsEditMode() && can_render;
+            const bool hud_visible = can_render && nismara::ui::CabinHud::Instance().ShouldRender();
+            const bool radio_notification =
+                can_render && nismara::ui::TabletGui::Instance().HasRadioNotification();
+            const bool interactive_visible = tablet_visible || hud_edit_mode;
+
+            if (interactive_visible != self.last_frame_visible_) {
+                self.last_frame_visible_ = interactive_visible;
+                self.OnOverlayVisibilityChanged(interactive_visible);
+            }
+            if (!tablet_visible && !radio_notification && !hud_visible && self.main_rtv_ != nullptr) {
+                // Immediately release swapchain backbuffer reference when all overlays are hidden
+                self.CleanupRenderTarget();
+            }
+
+            if (tablet_visible || radio_notification || hud_visible) {
                 if (self.main_rtv_ == nullptr) {
                     self.CreateRenderTarget(swap_chain);
                 }
 
                 if (self.main_rtv_ != nullptr) {
-                    // Initialize and update Ultralight web surface bridge on-demand
-                    auto& web_bridge = nismara::ui::WebSurfaceBridge::Instance();
-                    if (!web_bridge.IsInitialized() && !self.web_bridge_init_attempted_) {
-                        self.web_bridge_init_attempted_ = true;
-                        web_bridge.Initialize();
-                    }
-                    if (web_bridge.IsInitialized()) {
-                        web_bridge.DispatchTelemetry();
-                        web_bridge.UpdateTexture(self.device_, self.context_);
+                    if (tablet_visible) {
+                        // Initialize and update Ultralight web surface bridge on-demand (NEVER for Cabin HUD!)
+                        auto& web_bridge = nismara::ui::WebSurfaceBridge::Instance();
+                        if (!web_bridge.IsInitialized() && !self.web_bridge_init_attempted_) {
+                            self.web_bridge_init_attempted_ = true;
+                            web_bridge.Initialize();
+                        }
+                        if (web_bridge.IsInitialized()) {
+                            web_bridge.DispatchTelemetry();
+                            web_bridge.UpdateTexture(self.device_, self.context_);
+                        }
                     }
 
                     ImGui_ImplDX11_NewFrame();
                     ImGui_ImplWin32_NewFrame();
+                    {
+                        ImGuiIO& frame_io = ImGui::GetIO();
+                        if (self.bb_width_ > 0 && self.bb_height_ > 0 &&
+                            frame_io.DisplaySize.x > 1.0f && frame_io.DisplaySize.y > 1.0f) {
+                            frame_io.DisplayFramebufferScale = ImVec2(
+                                static_cast<float>(self.bb_width_) / frame_io.DisplaySize.x,
+                                static_cast<float>(self.bb_height_) / frame_io.DisplaySize.y);
+                        } else {
+                            frame_io.DisplayFramebufferScale = ImVec2(1.0f, 1.0f);
+                        }
+                    }
                     ImGui::NewFrame();
 
-                    ImGui::GetIO().MouseDrawCursor = true;
-                    nismara::ui::TabletGui::Instance().Render();
+                    ImGui::GetIO().MouseDrawCursor = interactive_visible;
+                    if (hud_visible) {
+                        nismara::ui::CabinHud::Instance().Render();
+                    }
+                    if (tablet_visible) {
+                        nismara::ui::TabletGui::Instance().Render();
+                    }
+                    if (radio_notification) {
+                        nismara::ui::TabletGui::Instance().RenderRadioNotification();
+                    }
 
                     ImGui::Render();
                     self.context_->OMSetRenderTargets(1, &self.main_rtv_, nullptr);

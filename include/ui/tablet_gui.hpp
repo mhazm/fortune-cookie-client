@@ -44,6 +44,8 @@ public:
      * @brief Renders the iPhone 16 window during IDXGISwapChain::Present when visible.
      */
     void Render();
+    void RenderRadioNotification();
+    bool HasRadioNotification() const;
 
     /**
      * @brief Toggles the visibility of the phone overlay (resets to Lock Screen if configured).

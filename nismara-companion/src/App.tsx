@@ -6,6 +6,7 @@ import { relaunch } from "@tauri-apps/plugin-process";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import packageJson from "../package.json";
 import { PhoneCustomizationSection } from "./PhoneCustomizationSection";
+import { CabinHudSettingsSection } from "./components/CabinHudSettingsSection";
 import {
   LayoutGrid,
   User,
@@ -88,11 +89,14 @@ interface OngoingJobData {
   sourceCity: string;
   destinationCity: string;
   cargoName: string;
+  plannedDistanceKm?: number;
+  lockedCargoPrice?: number;
   isSpecialContract?: boolean;
   checkpoint?: {
     drivenDistanceKm?: number;
     fuelUsedLiters?: number;
     accumVehicleDamage?: number;
+    accumTrailerDamage?: number;
     accumCargoDamage?: number;
     currentStage?: number;
     passengerSatisfaction?: number;
@@ -372,6 +376,7 @@ export default function App() {
     ats_home_valid: boolean;
   } | null>(null);
   const [hideToTrayOnLaunch, setHideToTrayOnLaunch] = useState(() => localStorage.getItem("nsm_tray_on_launch") === "true");
+  const [settingsSubTab, setSettingsSubTab] = useState<"general" | "hud" | "phone">("general");
   const [pendingOfflineJobs, setPendingOfflineJobs] = useState<PendingOfflineJobSummary[]>([]);
   const [syncingOfflineJobs, setSyncingOfflineJobs] = useState(false);
 
@@ -1857,34 +1862,99 @@ export default function App() {
                             </>
                           )}
                         </span>
+                        {driverProfile.ongoingJob.lockedCargoPrice &&
+                          driverProfile.ongoingJob.lockedCargoPrice > 0 && (
+                            <span className="px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 text-[10px] font-mono font-bold">
+                              {driverProfile.ongoingJob.lockedCargoPrice.toFixed(2)} NC/km
+                            </span>
+                          )}
                         {driverProfile.ongoingJob.isSpecialContract && (
                           <span className="px-2 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30 text-[10px] font-bold">
                             SPECIAL CONTRACT
                           </span>
                         )}
                       </div>
+
+                      {(() => {
+                        const drivenKm = Math.round(
+                          driverProfile.ongoingJob.checkpoint?.drivenDistanceKm ?? 0
+                        );
+                        const plannedKm = Math.round(
+                          driverProfile.ongoingJob.plannedDistanceKm ?? 0
+                        );
+                        if (plannedKm <= 0) return null;
+                        const pct = Math.min(100, Math.max(0, Math.round((drivenKm / plannedKm) * 100)));
+                        return (
+                          <div className="space-y-1.5 pt-1 max-w-md">
+                            <div className="flex justify-between text-[11px] text-slate-400">
+                              <span>Progres Perjalanan</span>
+                              <span className="font-mono text-sky-300 font-semibold">{pct}%</span>
+                            </div>
+                            <div className="w-full h-1.5 rounded-full bg-slate-800 overflow-hidden">
+                              <div
+                                style={{ width: `${pct}%` }}
+                                className="h-full rounded-full bg-gradient-to-r from-sky-500 to-emerald-400 transition-all"
+                              />
+                            </div>
+                          </div>
+                        );
+                      })()}
                     </div>
 
-                    <div className="p-4 rounded-xl bg-slate-950/70 border border-slate-800 text-xs space-y-2">
-                      <div className="flex justify-between text-slate-400">
-                        <span>Jarak Tempuh:</span>
-                        <span className="font-mono text-white font-bold">
-                          {Math.round(driverProfile.ongoingJob.checkpoint?.drivenDistanceKm ?? 0)} km
-                        </span>
-                      </div>
-                      <div className="flex justify-between text-slate-400">
-                        <span>Bahan Bakar:</span>
-                        <span className="font-mono text-white font-bold">
-                          {Math.round(driverProfile.ongoingJob.checkpoint?.fuelUsedLiters ?? 0)} L
-                        </span>
-                      </div>
-                      <div className="flex justify-between text-slate-400">
-                        <span>Kerusakan:</span>
-                        <span className="font-mono text-emerald-400 font-bold">
-                          {Math.round((driverProfile.ongoingJob.checkpoint?.accumVehicleDamage ?? 0) * 100)}%
-                        </span>
-                      </div>
-                    </div>
+                    {(() => {
+                      const cp = driverProfile.ongoingJob.checkpoint;
+                      const drivenKm = Math.round(cp?.drivenDistanceKm ?? 0);
+                      const plannedKm = Math.round(
+                        driverProfile.ongoingJob.plannedDistanceKm ?? 0
+                      );
+                      const fuelL = Math.round(cp?.fuelUsedLiters ?? 0);
+                      const maxDmgPct = Math.round(
+                        Math.max(
+                          cp?.accumVehicleDamage ?? 0,
+                          cp?.accumTrailerDamage ?? 0,
+                          cp?.accumCargoDamage ?? 0
+                        ) * 100
+                      );
+                      const dmgColor =
+                        maxDmgPct <= 1
+                          ? "text-emerald-400"
+                          : maxDmgPct <= 10
+                          ? "text-amber-400"
+                          : "text-rose-400";
+                      const isCoach = driverProfile.ongoingJob.jobCategory === "coach";
+                      const satPct = Math.round(cp?.passengerSatisfaction ?? 100);
+                      const satColor =
+                        satPct >= 80
+                          ? "text-emerald-400"
+                          : satPct >= 60
+                          ? "text-amber-400"
+                          : "text-rose-400";
+
+                      return (
+                        <div className="p-4 rounded-xl bg-slate-950/70 border border-slate-800 text-xs space-y-2">
+                          <div className="flex justify-between text-slate-400">
+                            <span>Jarak Tempuh:</span>
+                            <span className="font-mono text-white font-bold">
+                              {plannedKm > 0 ? `${drivenKm} / ${plannedKm} km` : `${drivenKm} km`}
+                            </span>
+                          </div>
+                          <div className="flex justify-between text-slate-400">
+                            <span>Bahan Bakar:</span>
+                            <span className="font-mono text-white font-bold">{fuelL} L</span>
+                          </div>
+                          {isCoach && (
+                            <div className="flex justify-between text-slate-400">
+                              <span>Kepuasan Penumpang:</span>
+                              <span className={`font-mono font-bold ${satColor}`}>{satPct}%</span>
+                            </div>
+                          )}
+                          <div className="flex justify-between text-slate-400">
+                            <span>Kerusakan:</span>
+                            <span className={`font-mono font-bold ${dmgColor}`}>{maxDmgPct}%</span>
+                          </div>
+                        </div>
+                      );
+                    })()}
                   </div>
                 </div>
               ) : driverProfile?.lastCompletedJob ? (
@@ -2442,10 +2512,38 @@ export default function App() {
                 <span>Pengaturan Nismara Companion</span>
               </h2>
               <p className="text-sm text-slate-400 mt-1">
-                Atur lokasi game, akun Discord, status Discord, dan preferensi aplikasi.
+                Atur lokasi game, akun Discord, tampilan Companion Phone, dan HUD Kabin.
               </p>
+
+              {/* Settings Sub-Navigation */}
+              <div className="mt-4 inline-flex flex-wrap items-center gap-1.5 p-1 rounded-xl bg-slate-900 border border-slate-800">
+                {[
+                  { id: "general", label: "Umum & Game" },
+                  { id: "hud", label: "HUD Kabin" },
+                  { id: "phone", label: "Companion Phone" },
+                ].map((sub) => (
+                  <button
+                    key={sub.id}
+                    type="button"
+                    onClick={() => setSettingsSubTab(sub.id as "general" | "hud" | "phone")}
+                    className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                      settingsSubTab === sub.id
+                        ? "bg-sky-500 text-slate-950 shadow-sm"
+                        : "text-slate-400 hover:text-slate-200 hover:bg-slate-800/70"
+                    }`}
+                  >
+                    {sub.label}
+                  </button>
+                ))}
+              </div>
             </div>
 
+            {settingsSubTab === "hud" && <CabinHudSettingsSection onNotify={notify} />}
+
+            {settingsSubTab === "phone" && <PhoneCustomizationSection onNotify={notify} />}
+
+            {settingsSubTab === "general" && (
+            <>
             {/* GAME SETTINGS (TRUCKY-STYLE INSTALL DIR & HOME / DOCUMENTS DIR) */}
             {(() => {
               const ets2Detected = systemStatus?.games.find((g) => g.id === "ets2");
@@ -2905,9 +3003,6 @@ export default function App() {
               </div>
             </div>
 
-            {/* PHONE CUSTOMIZATION & KEYBINDS */}
-            <PhoneCustomizationSection onNotify={notify} />
-
             {/* SYNC & UPDATE CARD */}
             <div className="p-6 rounded-2xl bg-slate-900/80 border border-slate-800 flex flex-wrap items-center justify-between gap-4">
               <div className="space-y-1">
@@ -2949,6 +3044,8 @@ export default function App() {
                 </button>
               </div>
             </div>
+            </>
+            )}
             </div>
           </div>
         )}

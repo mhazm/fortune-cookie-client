@@ -728,6 +728,93 @@ export const DispatchApp: React.FC<Props> = ({ telemetry, onBack }) => {
                       </div>
                     </div>
                   </div>
+
+                  {/* Company Partner Reputation Badge (Truck & Road Trip only; skipped for Coaches) */}
+                  {!isCoach && telemetry.company_rep_available && (() => {
+                    const repTier = telemetry.company_rep_tier || 1;
+                    const repScore = telemetry.company_rep_score || 0;
+                    const repLabel = telemetry.company_rep_tier_label || 'Mitra Baru';
+                    const repBonusPct = Math.round((telemetry.company_rep_bonus_pct || 0) * 100);
+                    const repEligibleLive = !isRaceMiles && !isInvalidSpeed && accumCargoDmg <= 3.0;
+                    const tierColor =
+                      repTier >= 5
+                        ? '#fbbf24'
+                        : repTier === 4
+                        ? '#34d399'
+                        : repTier === 3
+                        ? '#38bdf8'
+                        : repTier === 2
+                        ? '#a78bfa'
+                        : '#94a3b8';
+
+                    return (
+                      <div
+                        className="tabular-nums"
+                        style={{
+                          backgroundColor: 'rgba(15, 23, 42, 0.72)',
+                          borderRadius: 10,
+                          padding: '8px 10px',
+                          border: `1px solid ${tierColor}44`,
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: 6,
+                        }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 5, minWidth: 0 }}>
+                            <Award size={13} color={tierColor} style={{ flexShrink: 0 }} />
+                            <span style={{ fontSize: 10.5, fontWeight: 800, color: tierColor }}>
+                              {repLabel}
+                            </span>
+                            <span style={{ fontSize: 10, fontWeight: 700, color: '#e2e8f0' }}>
+                              {repScore.toFixed(1)}%
+                            </span>
+                          </div>
+                          {repBonusPct > 0 ? (
+                            <span
+                              style={{
+                                fontSize: 9.5,
+                                fontWeight: 800,
+                                padding: '2px 6px',
+                                borderRadius: 5,
+                                backgroundColor: repEligibleLive ? `${tierColor}22` : 'rgba(239, 68, 68, 0.16)',
+                                color: repEligibleLive ? tierColor : '#f87171',
+                                border: `1px solid ${repEligibleLive ? `${tierColor}44` : 'rgba(239, 68, 68, 0.35)'}`,
+                                whiteSpace: 'nowrap',
+                              }}
+                            >
+                              {repEligibleLive ? `Bonus +${repBonusPct}% NC & XP` : 'Bonus Hangus'}
+                            </span>
+                          ) : (
+                            <span style={{ fontSize: 9.5, fontWeight: 700, color: '#94a3b8' }}>
+                              Target 20% (+5%)
+                            </span>
+                          )}
+                        </div>
+
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, fontSize: 9.5, color: '#94a3b8' }}>
+                          {telemetry.company_rep_source_name ? (
+                            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                              Asal: <strong style={{ color: '#cbd5e1' }}>{telemetry.company_rep_source_name}</strong> ({(telemetry.company_rep_source_score || 0).toFixed(1)}%)
+                            </span>
+                          ) : <span />}
+                          {telemetry.company_rep_dest_name ? (
+                            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', textAlign: 'right' }}>
+                              Tujuan: <strong style={{ color: '#cbd5e1' }}>{telemetry.company_rep_dest_name}</strong> ({(telemetry.company_rep_dest_score || 0).toFixed(1)}%)
+                            </span>
+                          ) : null}
+                        </div>
+
+                        <div style={{ fontSize: 9, color: repEligibleLive ? '#64748b' : '#fca5a5' }}>
+                          {repEligibleLive
+                            ? 'Jaga kerusakan kargo <= 3% dan Real Miles untuk bonus mitra.'
+                            : accumCargoDmg > 3.0
+                            ? `Kerusakan kargo ${accumCargoDmg.toFixed(1)}% melewati batas 3% untuk bonus mitra.`
+                            : 'Kecepatan melewati batas Real Miles, bonus mitra tidak aktif.'}
+                        </div>
+                      </div>
+                    );
+                  })()}
                 </div>
 
                 {/* 2. Route Timeline & GPS Progress Card */}

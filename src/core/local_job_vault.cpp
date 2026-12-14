@@ -420,6 +420,8 @@ bool LocalJobVault::PersistActiveStateLocked(const TelemetrySnapshot& snap, cons
             {"vaultVersion", 1},
             {"clientJobUuid", active_.client_job_uuid},
             {"serverJobId", active_.server_job_id},
+            {"resumedFromCloud", active_.resumed_from_cloud},
+            {"draftRouteUrl", active_.draft_route_url},
             {"gameId", active_.game_id},
             {"gameMode", active_.game_mode},
             {"marketType", active_.market_type},
@@ -588,6 +590,8 @@ bool LocalJobVault::TryResumeActiveJob(
         restored.active = true;
         restored.client_job_uuid = SafeJsonStr(doc, "clientJobUuid");
         restored.server_job_id = SafeJsonStr(doc, "serverJobId");
+        restored.resumed_from_cloud = SafeJsonBool(doc, "resumedFromCloud", false);
+        restored.draft_route_url = SafeJsonStr(doc, "draftRouteUrl");
         restored.game_id = game_id_str;
         restored.game_mode = SafeJsonStr(doc, "gameMode", "sp");
         restored.market_type = SafeJsonStr(doc, "marketType", "Freight Market");
@@ -709,6 +713,8 @@ bool LocalJobVault::TryResumeActiveJob(
         if (state_obj.contains("routePath")) {
             out_resume.route_path = DeserializeRoutePoints(state_obj["routePath"]);
         }
+        out_resume.resumed_from_cloud = active_.resumed_from_cloud;
+        out_resume.draft_route_url = active_.draft_route_url;
 
         Logger::Instance().Info(
             "VAULT",
@@ -791,6 +797,329 @@ std::string LocalJobVault::BeginJob(
         "Created local job vault: uuid=" + active_.client_job_uuid +
             " | route=" + active_.source_city + " -> " + active_.destination_city);
     return active_.client_job_uuid;
+}
+
+bool LocalJobVault::BeginJobFromCloudResume(
+    const TelemetrySnapshot& snap,
+    const CloudOngoingJobResume& cloud,
+    const std::string& driver_token,
+    const std::string& fleet_number,
+    const std::string& game_mode,
+    LocalVaultResumeData& out_resume) {
+    if (!cloud.valid || cloud.job_id.empty()) return false;
+
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    const bool is_coach = (snap.job_category == "coach" || cloud.job_category == "coach");
+    const bool is_car = (snap.job_category == "car" || cloud.job_category == "car");
+
+    ActiveState next{};
+    next.active = true;
+    next.client_job_uuid = (!cloud.client_job_uuid.empty() && cloud.client_job_uuid.size() >= 8)
+                               ? cloud.client_job_uuid
+                               : security::GenerateUuidV4();
+    next.server_job_id = cloud.job_id;
+    next.resumed_from_cloud = true;
+    next.draft_route_url = cloud.draft_route_url;
+    next.game_id = NormalizeGameIdStr(snap.game_id.empty() ? cloud.game_id : snap.game_id);
+    next.game_mode = game_mode.empty() ? "sp" : game_mode;
+    next.market_type = NormalizeMarketTypeForVault(snap.job_market, is_coach, is_car);
+    next.job_category = is_coach ? "coach" : (is_car ? "car" : "truck");
+    next.coach_route_fingerprint = snap.coach_route_fingerprint;
+    next.source_city = snap.origin_city.empty() ? cloud.source_city : snap.origin_city;
+    next.destination_city = snap.destination_city.empty() ? cloud.destination_city : snap.destination_city;
+    next.source_company = snap.origin_company;
+    next.destination_company = snap.destination_company;
+    next.cargo_id = is_coach ? "Passengers" : (snap.cargo_id.empty() ? cloud.cargo_id : snap.cargo_id);
+    next.cargo_name = is_coach ? "Passengers" : (snap.cargo_name.empty() ? cloud.cargo_name : snap.cargo_name);
+    next.cargo_mass_tons = (is_coach || is_car) ? 0.0f : (snap.cargo_mass_kg / 1000.0f);
+    next.planned_distance_km = snap.planned_distance_km > 0 ? snap.planned_distance_km : cloud.planned_distance_km;
+    next.vehicle_brand = snap.truck_brand;
+    next.vehicle_model = snap.truck_name;
+    next.vehicle_in_game_id = snap.truck_in_game_id;
+    next.fleet_number = fleet_number;
+
+    next.hardcore_eligible_at_start = cloud.hardcore_eligible_at_start;
+    next.has_forbidden_mods = snap.hc_forbidden_mods_found;
+    next.forbidden_mods_summary = snap.hc_forbidden_mods_list;
+    next.hc_traffic_ok = snap.hc_traffic_ok;
+    next.hc_fatigue_ok = snap.hc_fatigue_ok;
+    next.hc_police_ok = snap.hc_police_ok;
+    next.hc_parking_ok = snap.hc_parking_ok;
+    next.hc_road_events_ok = snap.hc_road_events_ok;
+    next.hc_rain_prob_ok = snap.hc_rain_prob_ok;
+    next.hc_advanced_coupling_ok = snap.hc_advanced_coupling_ok;
+    next.hc_fuel_simulation_ok = snap.hc_fuel_simulation_ok;
+    next.hc_air_brake_ok = snap.hc_air_brake_ok;
+
+    next.token_sha256 = security::ComputeSha256Hex(driver_token);
+    next.started_at_sec = (cloud.started_at_sec >= 1700000000) ? cloud.started_at_sec : CurrentUnixSeconds();
+    next.session_mono_origin_ms = GetTickCount64();
+    next.start_mono_ms = static_cast<int64_t>(next.session_mono_origin_ms);
+    next.accumulated_mono_ms = std::max<int64_t>(0, cloud.duration_seconds) * 1000;
+
+    // Genesis hash bound to cloud's clientJobUuid & startedAtSec
+    const std::string genesis_msg =
+        "chain:v1:start|" + next.client_job_uuid + "|" + next.token_sha256 + "|" +
+        next.game_id + "|" + next.source_city + "|" + next.destination_city + "|" +
+        next.cargo_id + "|" + std::to_string(next.started_at_sec) + "|" +
+        std::to_string(next.start_mono_ms);
+    next.genesis_hash = security::ComputeClientHmacHex(genesis_msg);
+    next.last_hash = next.genesis_hash;
+
+    // Seed Session-1 baseline metrics as segment #1 so Hash Chain is monotonically locked from Session 1
+    const int64_t base_mono_ms = next.accumulated_mono_ms;
+    const int64_t base_km_10 = static_cast<int64_t>(std::llround(std::max(0.0, cloud.driven_distance_km) * 10.0));
+    const int64_t base_fuel_10 = static_cast<int64_t>(std::llround(std::max(0.0, cloud.fuel_used_liters) * 10.0));
+    const int32_t base_max_spd = static_cast<int32_t>(std::lround(std::max(0.0f, cloud.max_speed_kmh)));
+    const int32_t base_dmg_veh = std::clamp<int32_t>(static_cast<int32_t>(std::lround(cloud.accum_vehicle_damage * 100.0f)), 0, 100);
+    const int32_t base_dmg_trl = std::clamp<int32_t>(static_cast<int32_t>(std::lround(cloud.accum_trailer_damage * 100.0f)), 0, 100);
+    const int32_t base_dmg_crg = std::clamp<int32_t>(static_cast<int32_t>(std::lround(cloud.accum_cargo_damage * 100.0f)), 0, 100);
+    const int32_t base_fines = static_cast<int32_t>(cloud.fines.size());
+    const int32_t base_hc_disq = (cloud.hardcore_disqualified || !cloud.hardcore_eligible_at_start || snap.hardcore_disqualified) ? 1 : 0;
+
+    const std::string seg1_msg =
+        "chain:v1:cp|" + next.last_hash + "|1|" +
+        std::to_string(base_mono_ms) + "|" + std::to_string(base_km_10) + "|" +
+        std::to_string(base_fuel_10) + "|" + std::to_string(base_max_spd) + "|" +
+        std::to_string(base_dmg_veh) + "|" + std::to_string(base_dmg_trl) + "|" +
+        std::to_string(base_dmg_crg) + "|" + std::to_string(base_fines) + "|" +
+        std::to_string(base_hc_disq);
+    ChainSegment seg1{};
+    seg1.seq = 1;
+    seg1.mono_delta_ms = base_mono_ms;
+    seg1.driven_km_10 = base_km_10;
+    seg1.fuel_l_10 = base_fuel_10;
+    seg1.max_spd = base_max_spd;
+    seg1.dmg_veh = base_dmg_veh;
+    seg1.dmg_trl = base_dmg_trl;
+    seg1.dmg_crg = base_dmg_crg;
+    seg1.fines_count = base_fines;
+    seg1.hc_disq = base_hc_disq;
+    seg1.hash = security::ComputeClientHmacHex(seg1_msg);
+
+    next.last_hash = seg1.hash;
+    next.last_mono_delta_ms = base_mono_ms;
+    next.last_driven_km_10 = base_km_10;
+    next.last_fuel_l_10 = base_fuel_10;
+    next.last_max_spd = base_max_spd;
+    next.last_dmg_veh = base_dmg_veh;
+    next.last_dmg_trl = base_dmg_trl;
+    next.last_dmg_crg = base_dmg_crg;
+    next.last_fines_count = base_fines;
+    next.last_hc_disq = base_hc_disq;
+    next.segments.push_back(std::move(seg1));
+
+    active_ = std::move(next);
+
+    // Populate out_resume for TelemetrySnapshot hydration
+    out_resume = LocalVaultResumeData{};
+    out_resume.client_job_uuid = active_.client_job_uuid;
+    out_resume.server_job_id = active_.server_job_id;
+    out_resume.started_at_sec = active_.started_at_sec;
+    out_resume.driven_distance_km = cloud.driven_distance_km;
+    out_resume.fuel_used_liters = cloud.fuel_used_liters;
+    out_resume.max_speed_kmh = cloud.max_speed_kmh;
+    out_resume.average_speed_kmh = cloud.average_speed_kmh;
+    out_resume.accum_vehicle_damage = cloud.accum_vehicle_damage;
+    out_resume.accum_trailer_damage = cloud.accum_trailer_damage;
+    out_resume.accum_cargo_damage = cloud.accum_cargo_damage;
+    out_resume.duration_seconds = cloud.duration_seconds;
+    out_resume.hardcore_eligible_at_start = cloud.hardcore_eligible_at_start;
+    out_resume.hardcore_disqualified = (base_hc_disq != 0);
+    out_resume.hardcore_disqualify_reason = !cloud.hardcore_disqualify_reason.empty()
+                                                ? cloud.hardcore_disqualify_reason
+                                                : snap.hardcore_disqualify_reason;
+    out_resume.sustained_race_miles = cloud.sustained_race_miles;
+    out_resume.sustained_invalid_stats = cloud.sustained_invalid_stats;
+    out_resume.max_continuous_overspeed_sec = cloud.max_continuous_overspeed_sec;
+    out_resume.max_continuous_invalid_sec = cloud.max_continuous_invalid_sec;
+    out_resume.comfort_score = cloud.comfort_score;
+    out_resume.max_lateral_g = cloud.max_lateral_g;
+    out_resume.max_braking_g = cloud.max_braking_g;
+    out_resume.harsh_braking_count = cloud.harsh_braking_count;
+    out_resume.sharp_turn_count = cloud.sharp_turn_count;
+    out_resume.hard_accel_count = cloud.hard_accel_count;
+    out_resume.coach_current_stage = cloud.coach_current_stage;
+    out_resume.coach_satisfaction = cloud.coach_satisfaction;
+    out_resume.coach_min_satisfaction = cloud.coach_min_satisfaction;
+    out_resume.coach_stops = cloud.coach_stops;
+    out_resume.fines = cloud.fines;
+    out_resume.incidents = cloud.incidents;
+    out_resume.resumed_from_cloud = true;
+    out_resume.draft_route_url = cloud.draft_route_url;
+    out_resume.locked_cargo_price = cloud.locked_cargo_price;
+    out_resume.is_special_contract = cloud.is_special_contract;
+
+    // Persist hydrated local vault immediately using Session-1 baseline state
+    if (!driver_token.empty()) {
+        TelemetrySnapshot hydrated_snap = snap;
+        hydrated_snap.job_driven_distance_km = static_cast<float>(cloud.driven_distance_km);
+        hydrated_snap.job_fuel_consumed_liters = static_cast<float>(cloud.fuel_used_liters);
+        hydrated_snap.job_max_speed_kmh = cloud.max_speed_kmh;
+        hydrated_snap.job_average_speed_kmh = cloud.average_speed_kmh;
+        hydrated_snap.job_accum_vehicle_damage = cloud.accum_vehicle_damage;
+        hydrated_snap.job_accum_trailer_damage = cloud.accum_trailer_damage;
+        hydrated_snap.job_accum_cargo_damage = cloud.accum_cargo_damage;
+        hydrated_snap.hardcore_disqualified = out_resume.hardcore_disqualified;
+        hydrated_snap.hardcore_disqualify_reason = out_resume.hardcore_disqualify_reason;
+        hydrated_snap.sustained_race_miles = cloud.sustained_race_miles;
+        hydrated_snap.sustained_invalid_stats = cloud.sustained_invalid_stats;
+        hydrated_snap.max_continuous_overspeed_sec = cloud.max_continuous_overspeed_sec;
+        hydrated_snap.max_continuous_invalid_sec = cloud.max_continuous_invalid_sec;
+        hydrated_snap.comfort_score = cloud.comfort_score;
+        hydrated_snap.max_lateral_g = cloud.max_lateral_g;
+        hydrated_snap.max_braking_g = cloud.max_braking_g;
+        hydrated_snap.harsh_braking_count = cloud.harsh_braking_count;
+        hydrated_snap.sharp_turn_count = cloud.sharp_turn_count;
+        hydrated_snap.hard_accel_count = cloud.hard_accel_count;
+        hydrated_snap.job_fines = cloud.fines;
+        hydrated_snap.job_incidents = cloud.incidents;
+        if (!cloud.coach_stops.empty()) hydrated_snap.coach_stops = cloud.coach_stops;
+        hydrated_snap.coach_current_stage = cloud.coach_current_stage;
+        hydrated_snap.coach_satisfaction = cloud.coach_satisfaction;
+        hydrated_snap.coach_min_satisfaction = cloud.coach_min_satisfaction;
+        PersistActiveStateLocked(hydrated_snap, driver_token);
+    }
+
+    if (!cloud.draft_route_url.empty()) {
+        WriteHydrateDraftRouteRequest(cloud.job_id, cloud.draft_route_url);
+    }
+
+    Logger::Instance().Info(
+        "VAULT",
+        "Hydrated local vault from Cloud Resume: jobId=#" + active_.server_job_id +
+            " | uuid=" + active_.client_job_uuid +
+            " | driven=" + std::to_string(static_cast<int>(cloud.driven_distance_km)) +
+            " km | incidents=" + std::to_string(cloud.incidents.size()) +
+            " | draftRoute=" + (cloud.draft_route_url.empty() ? "none" : "yes"));
+    return true;
+}
+
+void LocalJobVault::MarkCloudResumedDraftUrl(
+    const std::string& server_job_id,
+    const std::string& draft_route_url,
+    const std::string& driver_token) {
+    if (server_job_id.empty()) return;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!active_.active) return;
+        active_.server_job_id = server_job_id;
+        active_.resumed_from_cloud = true;
+        if (!draft_route_url.empty()) {
+            active_.draft_route_url = draft_route_url;
+        }
+        if (!driver_token.empty()) {
+            const auto snap = TelemetryState::Instance().GetSnapshot();
+            PersistActiveStateLocked(snap, driver_token);
+        }
+    }
+    if (!draft_route_url.empty()) {
+        WriteHydrateDraftRouteRequest(server_job_id, draft_route_url);
+    }
+}
+
+bool LocalJobVault::WriteHydrateDraftRouteRequest(
+    const std::string& server_job_id,
+    const std::string& draft_route_url) {
+    if (server_job_id.empty() || draft_route_url.empty()) return false;
+    try {
+        const auto comp_data = ConfigManager::Instance().GetCompanionDataDirectory();
+        if (comp_data.empty()) return false;
+        const auto snap_dir = comp_data / L"pending_snapshots";
+        const json req_doc = {
+            {"jobId", server_job_id},
+            {"draftRouteUrl", draft_route_url},
+        };
+        const auto target = snap_dir / ("hydrate_" + server_job_id + ".req");
+        return AtomicWriteSealedFile(
+            target,
+            req_doc.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
+    } catch (...) {
+        return false;
+    }
+}
+
+bool LocalJobVault::WriteCloudSnapshotHandoff(
+    const TelemetrySnapshot& snap,
+    const std::string& game_mode) const {
+    try {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!active_.active) return false;
+        const std::string job_id = !active_.server_job_id.empty()
+                                       ? active_.server_job_id
+                                       : snap.active_job_db_id;
+        if (job_id.empty()) return false;
+
+        const auto comp_data = ConfigManager::Instance().GetCompanionDataDirectory();
+        if (comp_data.empty()) return false;
+        const auto snap_dir = comp_data / L"pending_snapshots";
+
+        const int64_t mono_ms = ComputeCurrentMonoDeltaMsLocked();
+        const int64_t duration_sec = std::max<int64_t>(1, mono_ms / 1000);
+        const bool is_coach = (active_.job_category == "coach");
+
+        json snapshot_meta = {
+            {"clientJobUuid", active_.client_job_uuid},
+            {"gameId", active_.game_id},
+            {"gameMode", game_mode.empty() ? active_.game_mode : game_mode},
+            {"jobCategory", active_.job_category},
+            {"currentStage", snap.coach_current_stage},
+            {"averageSpeedKmh", std::round(snap.job_average_speed_kmh * 10.0) / 10.0},
+            {"drivenDistanceKm", std::round(std::max(0.0f, snap.job_driven_distance_km) * 10.0) / 10.0},
+            {"fuelUsedLiters", std::round(std::max(0.0f, snap.job_fuel_consumed_liters) * 10.0) / 10.0},
+            {"maxSpeedKmh", std::round(std::max(0.0f, snap.job_max_speed_kmh))},
+            {"accumVehicleDamage", std::clamp(snap.job_accum_vehicle_damage, 0.0f, 1.0f)},
+            {"accumTrailerDamage", std::clamp(snap.job_accum_trailer_damage, 0.0f, 1.0f)},
+            {"accumCargoDamage", std::clamp(snap.job_accum_cargo_damage, 0.0f, 1.0f)},
+            {"durationSeconds", duration_sec},
+            {"lastPosX", snap.pos_x},
+            {"lastPosY", snap.pos_y},
+            {"lastPosZ", snap.pos_z},
+            {"hardcoreDisqualified", snap.hardcore_disqualified || (active_.last_hc_disq != 0)},
+            {"hardcoreDisqualifyReason", snap.hardcore_disqualify_reason},
+            {"startedAtSec", active_.started_at_sec},
+            {"speedCompliance", {
+                {"sustainedRaceMiles", snap.sustained_race_miles},
+                {"sustainedInvalidStats", snap.sustained_invalid_stats},
+                {"maxRaceStreakSec", snap.max_continuous_overspeed_sec},
+                {"maxInvalidStreakSec", snap.max_continuous_invalid_sec},
+            }},
+            {"comfort", {
+                {"comfortScore", std::round(snap.comfort_score * 10.0) / 10.0},
+                {"score", std::round(snap.comfort_score * 10.0) / 10.0},
+                {"maxLateralG", std::round(snap.max_lateral_g * 100.0) / 100.0},
+                {"maxBrakingG", std::round(snap.max_braking_g * 100.0) / 100.0},
+                {"harshBrakingCount", snap.harsh_braking_count},
+                {"sharpTurnCount", snap.sharp_turn_count},
+                {"hardAccelCount", snap.hard_accel_count},
+            }},
+            {"fines", SerializeFines(snap.job_fines)},
+            {"incidents", SerializeIncidents(snap.job_incidents)},
+        };
+        if (is_coach) {
+            snapshot_meta["stops"] = SerializeCoachStops(snap.coach_stops);
+            snapshot_meta["passengerSatisfaction"] = std::round(snap.coach_satisfaction * 1000.0) / 10.0;
+            snapshot_meta["minPassengerSatisfaction"] = std::round(snap.coach_min_satisfaction * 1000.0) / 10.0;
+        }
+
+        json handoff = {
+            {"jobId", job_id},
+            {"gameId", active_.game_id},
+            {"snapshot", std::move(snapshot_meta)},
+            {"points", SerializeRoutePoints(snap.job_route_points)},
+        };
+        if (!active_.draft_route_url.empty()) {
+            handoff["draftRouteUrl"] = active_.draft_route_url;
+        }
+
+        const auto target = snap_dir / (job_id + ".nsmsnap");
+        return AtomicWriteSealedFile(
+            target,
+            handoff.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
+    } catch (...) {
+        return false;
+    }
 }
 
 void LocalJobVault::UpdateServerJobId(const std::string& server_job_id, const std::string& driver_token) {
@@ -991,6 +1320,8 @@ bool LocalJobVault::FinalizeToOutbox(
         json payload = {
             {"clientJobUuid", active_.client_job_uuid},
             {"jobId", active_.server_job_id},
+            {"resumedFromCloud", active_.resumed_from_cloud},
+            {"draftRouteUrl", active_.draft_route_url},
             {"endEvent", end_event},
             {"startedAtSec", active_.started_at_sec},
             {"endedAtSec", ended_at_sec},

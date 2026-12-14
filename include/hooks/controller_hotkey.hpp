@@ -29,8 +29,10 @@ public:
      *        Gamepad or Steering Wheel button, then persists it to ConfigManager.
      */
     void StartCapture(int timeout_ms = 6000);
+    void StartRadioCapture(int timeout_ms = 6000);
     void CancelCapture();
     bool IsCapturing() const noexcept { return capturing_.load(); }
+    bool IsCapturingRadio() const noexcept { return capturing_.load() && radio_capturing_.load(); }
 
 private:
     ControllerHotkey() = default;
@@ -41,6 +43,7 @@ private:
 
     std::atomic<bool> running_{false};
     std::atomic<bool> capturing_{false};
+    std::atomic<bool> radio_capturing_{false};
     std::atomic<int64_t> capture_deadline_ms_{0};
     std::thread worker_;
 };

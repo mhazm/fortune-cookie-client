@@ -44,6 +44,10 @@ public:
     void CancelKeyboardCapture();
     bool IsCapturingKeyboard() const noexcept { return capturing_keyboard_.load(); }
 
+    void StartRadioKeyboardCapture();
+    void CancelRadioKeyboardCapture();
+    bool IsCapturingRadioKeyboard() const noexcept { return radio_capturing_keyboard_.load(); }
+
 private:
     WndProcHook() = default;
     ~WndProcHook() = default;
@@ -55,6 +59,8 @@ private:
     bool is_unicode_{true};
     std::atomic<bool> installed_{false};
     std::atomic<bool> capturing_keyboard_{false};
+    std::atomic<bool> radio_capturing_keyboard_{false};
+    std::atomic<int64_t> radio_capture_deadline_ms_{0};
 };
 
 } // namespace nismara::hooks

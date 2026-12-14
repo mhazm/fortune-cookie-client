@@ -43,6 +43,10 @@ struct LocalVaultResumeData {
     std::vector<std::pair<std::string, int64_t>> fines{};
     std::vector<JobIncidentEvent> incidents{};
     std::vector<RoutePoint> route_path{};
+    bool resumed_from_cloud{false};
+    std::string draft_route_url{};
+    double locked_cargo_price{1.5};
+    bool is_special_contract{false};
 };
 
 struct PendingOutboxEntry {
@@ -106,6 +110,45 @@ public:
         const std::string& driver_token,
         const std::string& fleet_number,
         const std::string& game_mode);
+
+    /**
+     * @brief Hydrates a new local vault on PC #2 (Warnet / DeepFreeze) from a cloud
+     *        `ongoingJob` snapshot returned by `/api/tracker/me`, seeding Session-1 metrics
+     *        into a fresh monotonic Hash Chain and requesting Companion to fetch `draft/<jobId>`.
+     */
+    bool BeginJobFromCloudResume(
+        const TelemetrySnapshot& snap,
+        const CloudOngoingJobResume& cloud,
+        const std::string& driver_token,
+        const std::string& fleet_number,
+        const std::string& game_mode,
+        LocalVaultResumeData& out_resume);
+
+    /**
+     * @brief Stamps cloud-resume metadata & requests draft route hydration when `/jobs/start`
+     *        returns `resumed: true` (race case where save loaded before `/me` finished).
+     */
+    void MarkCloudResumedDraftUrl(
+        const std::string& server_job_id,
+        const std::string& draft_route_url,
+        const std::string& driver_token);
+
+    /**
+     * @brief Writes an atomic handoff file to `data/pending_snapshots/<jobId>.nsmsnap`
+     *        so Nismara Companion uploads ~1 KB metadata + gzipped `draft/<jobId>` to R2
+     *        with zero blocking network I/O on the game thread.
+     */
+    bool WriteCloudSnapshotHandoff(
+        const TelemetrySnapshot& snap,
+        const std::string& game_mode) const;
+
+    /**
+     * @brief Requests Nismara Companion to download `draft/<jobId>` from R2 into
+     *        `data/jobs/cloud_route_<jobId>.json` for seamless Session-1 + Session-2 route merging.
+     */
+    static bool WriteHydrateDraftRouteRequest(
+        const std::string& server_job_id,
+        const std::string& draft_route_url);
 
     /**
      * @brief Stamps the server-assigned `jobId` onto the active local journal once
@@ -257,6 +300,10 @@ private:
         int32_t last_dmg_crg{0};
         int32_t last_fines_count{0};
         int32_t last_hc_disq{0};
+
+        // Hybrid Cloud Resume metadata
+        bool resumed_from_cloud{false};
+        std::string draft_route_url{};
     };
 
     static std::string NormalizeGameIdStr(const std::string& raw);

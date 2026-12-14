@@ -4,8 +4,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 mod customization;
+mod hud_settings;
 mod job_sync;
+mod radio;
+mod route_upload;
 mod security;
+mod sii_dispatcher;
+mod storing;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -1204,7 +1209,7 @@ fn serialize_clean_kv_config(existing: &BTreeMap<String, String>) -> String {
             .cloned()
             .unwrap_or_else(|| default.to_string())
     };
-    format!(
+    let mut out = format!(
         "# Nismara Companion Configuration\n\
          steam_id={}\n\
          toggle_hotkey_vk={}\n\
@@ -1236,7 +1241,46 @@ fn serialize_clean_kv_config(existing: &BTreeMap<String, String>) -> String {
         get("discord_rpc_enabled", "1"),
         get("ets2_home_dir", ""),
         get("ats_home_dir", "")
-    )
+    );
+
+    // Radio settings are written by both the Companion and the in-game plugin.
+    let radio_defaults: [(&str, &str); 10] = [
+        ("radio_enabled", "0"),
+        ("radio_volume", "0.500"),
+        ("radio_input_device", ""),
+        ("radio_output_device", ""),
+        ("radio_channel", "Global"),
+        ("radio_ptt_vk", "86"),
+        ("radio_ptt_mod", "0"),
+        ("radio_ptt_controller_bind", ""),
+        ("radio_ptt_controller_label", ""),
+        ("radio_server", ""),
+    ];
+    let mut known: Vec<String> = Vec::new();
+    for (key, default) in radio_defaults {
+        known.push(key.to_string());
+        out.push_str(&format!("{key}={}\n", get(key, default)));
+    }
+
+    // Keep any key we do not know about (written by another component).
+    for key in [
+        "steam_id", "toggle_hotkey_vk", "toggle_hotkey_mod", "toggle_controller_bind",
+        "toggle_controller_label", "overlay_start_visible", "lockscreen_wallpaper",
+        "homescreen_wallpaper", "phone_frame_color", "auto_lock_on_close", "phone_pos_x",
+        "phone_pos_y", "discord_rpc_enabled", "ets2_home_dir", "ats_home_dir",
+    ] {
+        known.push(key.to_string());
+    }
+    for (key, value) in existing {
+        if key == "radio_password" {
+            continue; // obsolete: credentials now come from the tracker token endpoint
+        }
+        if !known.iter().any(|k| k == key) {
+            out.push_str(&format!("{key}={value}\n"));
+        }
+    }
+
+    out
 }
 
 fn write_clean_kv_config(path: &Path, rpc_override: Option<bool>) -> Result<(), String> {
@@ -1657,7 +1701,7 @@ async fn fetch_driver_profile() -> Result<serde_json::Value, String> {
             env!("CARGO_PKG_VERSION"),
             active_game,
         )?;
-        let parsed: serde_json::Value = serde_json::from_str(&resp.body)
+        let mut parsed: serde_json::Value = serde_json::from_str(&resp.body)
             .map_err(|_| format!("Respon server tidak valid (HTTP {})", resp.status))?;
         if resp.status >= 400 {
             let msg = parsed
@@ -1666,6 +1710,8 @@ async fn fetch_driver_profile() -> Result<serde_json::Value, String> {
                 .unwrap_or("Autentikasi gagal");
             return Err(msg.to_string());
         }
+        let data_dir = get_companion_data_dir();
+        job_sync::hydrate_ongoing_job_from_local_vault(&mut parsed, &data_dir, &token);
         Ok(parsed)
     })
     .await
@@ -1981,6 +2027,20 @@ fn select_directory(title: String) -> Option<String> {
 
 static ALLOW_APP_EXIT: AtomicBool = AtomicBool::new(false);
 static EFFICIENCY_MODE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static DESIRED_EFFICIENCY_MODE: AtomicBool = AtomicBool::new(false);
+static RADIO_AUDIO_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_radio_audio_active(active: bool) {
+    let prev = RADIO_AUDIO_ACTIVE.swap(active, Ordering::SeqCst);
+    if prev != active {
+        apply_effective_windows_efficiency_mode();
+    }
+}
+
+fn set_windows_efficiency_mode(desired: bool) {
+    DESIRED_EFFICIENCY_MODE.store(desired, Ordering::SeqCst);
+    apply_effective_windows_efficiency_mode();
+}
 
 #[cfg(target_os = "windows")]
 #[link(name = "kernel32")]
@@ -1994,14 +2054,17 @@ unsafe extern "system" {
 
 /// Toggle Windows 11 Efficiency Mode (EcoQoS / green leaf in Task Manager)
 /// by combining ProcessPowerThrottling (ExecutionSpeed) + IDLE_PRIORITY_CLASS.
+/// Automatically suspended while real-time Radio audio is active so voice never crackles.
 #[cfg(target_os = "windows")]
-fn set_windows_efficiency_mode(enabled: bool) {
+fn apply_effective_windows_efficiency_mode() {
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, ProcessPowerThrottling, SetPriorityClass, SetProcessInformation,
         IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
         PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
     };
 
+    let enabled = DESIRED_EFFICIENCY_MODE.load(Ordering::SeqCst)
+        && !RADIO_AUDIO_ACTIVE.load(Ordering::SeqCst);
     let prev = EFFICIENCY_MODE_ACTIVE.swap(enabled, Ordering::SeqCst);
     if prev == enabled {
         return;
@@ -2043,6 +2106,8 @@ fn set_windows_efficiency_mode(enabled: bool) {
         "INFO ",
         if enabled {
             "Windows Efficiency Mode ENABLED (EcoQoS + Idle Priority + Working Set Trimmed)."
+        } else if RADIO_AUDIO_ACTIVE.load(Ordering::SeqCst) {
+            "Windows Efficiency Mode PAUSED (Normal Priority for active Radio audio)."
         } else {
             "Windows Efficiency Mode DISABLED (Normal Priority restored)."
         },
@@ -2050,7 +2115,9 @@ fn set_windows_efficiency_mode(enabled: bool) {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn set_windows_efficiency_mode(enabled: bool) {
+fn apply_effective_windows_efficiency_mode() {
+    let enabled = DESIRED_EFFICIENCY_MODE.load(Ordering::SeqCst)
+        && !RADIO_AUDIO_ACTIVE.load(Ordering::SeqCst);
     EFFICIENCY_MODE_ACTIVE.store(enabled, Ordering::SeqCst);
 }
 
@@ -2475,6 +2542,13 @@ pub fn run() {
             let gatekeeper_guard = create_companion_gatekeeper();
             app.manage(gatekeeper_guard);
 
+            // Radio IPC bridge (state/command JSON files for the in-game phone UI).
+            radio::start_ipc_bridge();
+            // Storing Unit IPC bridge & save-edit job dispatcher.
+            storing::start_ipc_bridge();
+            // Direct Client-to-R2 background route uploader (`data/pending_routes/`).
+            route_upload::start_background_worker();
+
             // Background Offline Outbox Auto-Sync (60s interval, 0% CPU & 0 HTTP when pending_jobs/ is empty,
             // works seamlessly even in Ultra-Low-Power Tray Mode while skipping while ETS2/ATS is running)
             std::thread::spawn(|| {
@@ -2630,7 +2704,17 @@ pub fn run() {
             list_game_screenshots,
             import_game_screenshot,
             save_keybind_settings,
-            capture_controller_button
+            capture_controller_button,
+            radio::get_radio_settings,
+            radio::save_radio_settings,
+            radio::list_audio_devices,
+            radio::start_radio,
+            radio::stop_radio,
+            radio::set_radio_ptt,
+            radio::set_radio_volume,
+            hud_settings::get_hud_settings,
+            hud_settings::save_hud_settings,
+            hud_settings::reset_hud_settings
         ])
         .build(tauri::generate_context!())
         .expect("error while building Nismara Companion")

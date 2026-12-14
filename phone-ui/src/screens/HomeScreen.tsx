@@ -9,6 +9,8 @@ import {
   Image as ImageIcon,
   Settings,
   Lock,
+  Radio,
+  Wrench,
 } from 'lucide-react';
 
 interface Props {
@@ -47,7 +49,13 @@ export const HomeScreen: React.FC<Props> = ({ telemetry, onOpenApp, onLock }) =>
     ? `[${telemetry.fleet_number}] ${baseTruck || 'Truk Aktif'}`
     : (baseTruck ? `[SEWA] ${baseTruck}` : 'Siaga / Jalan Bebas');
 
-  // 8 Grid Apps
+  // Grid Apps (Storing Unit appears only for verified Storing Division members)
+  const storingBadge = telemetry.storing_has_active
+    ? 'MISI'
+    : (telemetry.storing_open_count || 0) > 0
+    ? `${telemetry.storing_open_count}`
+    : undefined;
+
   const gridApps = [
     {
       id: 'telemetry' as PhoneAppId,
@@ -75,6 +83,18 @@ export const HomeScreen: React.FC<Props> = ({ telemetry, onOpenApp, onLock }) =>
       icon: Warehouse,
       gradient: 'linear-gradient(135deg, #34d399 0%, #059669 100%)',
     },
+    ...(telemetry.storing_can_access
+      ? [
+          {
+            id: 'storing' as PhoneAppId,
+            name: 'Storing',
+            icon: Wrench,
+            gradient: 'linear-gradient(135deg, #fb923c 0%, #c2410c 100%)',
+            badge: storingBadge,
+            badgeBg: telemetry.storing_has_active ? '#10b981' : '#f97316',
+          },
+        ]
+      : []),
     {
       id: 'penalty' as PhoneAppId,
       name: 'Penalti',
@@ -117,6 +137,12 @@ export const HomeScreen: React.FC<Props> = ({ telemetry, onOpenApp, onLock }) =>
       name: 'Tugas',
       icon: ClipboardList,
       gradient: 'linear-gradient(135deg, #fbbf24 0%, #d97706 100%)',
+    },
+    {
+      id: 'radio' as PhoneAppId,
+      name: 'Radio',
+      icon: Radio,
+      gradient: 'linear-gradient(135deg, #34d399 0%, #0d9488 100%)',
     },
     {
       id: 'nismara_id' as PhoneAppId,

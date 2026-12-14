@@ -14,6 +14,11 @@ struct PluginConfig {
     int toggle_hotkey_mod{0};   // Bitmask: 1=Ctrl, 2=Alt, 4=Shift
     std::string toggle_controller_bind{};  // e.g. "xinput:0x0020" or "joy:046D:C24F:btn:12"
     std::string toggle_controller_label{}; // Human-friendly display name
+    // Radio PTT (in-game voice handled by Nismara Companion)
+    int radio_ptt_vk{0x56}; // Default: V
+    int radio_ptt_mod{0};
+    std::string radio_ptt_controller_bind{};
+    std::string radio_ptt_controller_label{};
     bool overlay_start_visible{false};
 
     // iPhone 16 OS Customization
@@ -95,6 +100,8 @@ public:
     void SetAutoLockOnClose(bool auto_lock);
     void SetToggleHotkey(int vk, int mod);
     void SetToggleControllerBind(const std::string& bind, const std::string& label);
+    void SetRadioPttHotkey(int vk, int mod);
+    void SetRadioPttControllerBind(const std::string& bind, const std::string& label);
 
     /**
      * @brief Formats a Windows virtual-key code + modifier bitmask into a user-friendly label (e.g. "F11", "Ctrl + F9").

@@ -116,6 +116,8 @@ private:
     ID3D11DeviceContext* context_{nullptr};
     ID3D11RenderTargetView* main_rtv_{nullptr};
     HWND game_hwnd_{nullptr};
+    UINT bb_width_{0};
+    UINT bb_height_{0};
 
     static constexpr size_t kMaxCachedNonMouseDevices = 16;
     std::atomic<IDirectInputDevice8W*> active_mouse_device_{nullptr};

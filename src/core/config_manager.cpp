@@ -9,6 +9,8 @@
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
+#include <utility>
+#include <vector>
 
 namespace nismara::core {
 
@@ -261,6 +263,22 @@ bool ConfigManager::Load() {
                     config_.toggle_controller_bind = value;
                 } else if (key == "toggle_controller_label") {
                     config_.toggle_controller_label = value;
+                } else if (key == "radio_ptt_vk") {
+                    try {
+                        config_.radio_ptt_vk = std::stoi(value);
+                    } catch (...) {
+                        config_.radio_ptt_vk = 0x56;
+                    }
+                } else if (key == "radio_ptt_mod") {
+                    try {
+                        config_.radio_ptt_mod = std::stoi(value) & 0x7;
+                    } catch (...) {
+                        config_.radio_ptt_mod = 0;
+                    }
+                } else if (key == "radio_ptt_controller_bind") {
+                    config_.radio_ptt_controller_bind = value;
+                } else if (key == "radio_ptt_controller_label") {
+                    config_.radio_ptt_controller_label = value;
                 } else if (key == "overlay_start_visible") {
                     config_.overlay_start_visible = (value == "1" || value == "true");
                 } else if (key == "lockscreen_wallpaper" && !value.empty()) {
@@ -367,6 +385,42 @@ bool ConfigManager::Save() const {
         }
     }
 
+    // Preserve keys owned by other components (e.g. Companion radio settings),
+    // since Companion and plugin share the same config.dat.
+    std::vector<std::pair<std::string, std::string>> preserved;
+    {
+        static const char* kKnownKeys[] = {
+            "steam_id", "toggle_hotkey_vk", "toggle_hotkey_mod", "toggle_controller_bind",
+            "toggle_controller_label", "radio_ptt_vk", "radio_ptt_mod",
+            "radio_ptt_controller_bind", "radio_ptt_controller_label",
+            "overlay_start_visible", "lockscreen_wallpaper", "homescreen_wallpaper",
+            "phone_frame_color", "auto_lock_on_close", "phone_pos_x", "phone_pos_y",
+            "discord_rpc_enabled", "ets2_home_dir", "ats_home_dir",
+        };
+        std::ifstream existing_file(config_path_);
+        std::string line;
+        while (std::getline(existing_file, line)) {
+            const auto eq = line.find('=');
+            if (eq == std::string::npos) {
+                continue;
+            }
+            const std::string key = Trim(line.substr(0, eq));
+            if (key.empty() || key[0] == '#') {
+                continue;
+            }
+            bool known = false;
+            for (const char* known_key : kKnownKeys) {
+                if (key == known_key) {
+                    known = true;
+                    break;
+                }
+            }
+            if (!known) {
+                preserved.emplace_back(key, line.substr(eq + 1));
+            }
+        }
+    }
+
     std::ofstream file(config_path_, std::ios::out | std::ios::trunc);
     if (!file.is_open()) {
         return false;
@@ -379,6 +433,10 @@ bool ConfigManager::Save() const {
     file << "toggle_hotkey_mod=" << config_.toggle_hotkey_mod << "\n";
     file << "toggle_controller_bind=" << config_.toggle_controller_bind << "\n";
     file << "toggle_controller_label=" << config_.toggle_controller_label << "\n";
+    file << "radio_ptt_vk=" << config_.radio_ptt_vk << "\n";
+    file << "radio_ptt_mod=" << config_.radio_ptt_mod << "\n";
+    file << "radio_ptt_controller_bind=" << config_.radio_ptt_controller_bind << "\n";
+    file << "radio_ptt_controller_label=" << config_.radio_ptt_controller_label << "\n";
     file << "overlay_start_visible=" << (config_.overlay_start_visible ? 1 : 0) << "\n";
     file << "lockscreen_wallpaper=" << config_.lockscreen_wallpaper << "\n";
     file << "homescreen_wallpaper=" << config_.homescreen_wallpaper << "\n";
@@ -389,6 +447,9 @@ bool ConfigManager::Save() const {
     file << "discord_rpc_enabled=" << (config_.discord_rpc_enabled ? 1 : 0) << "\n";
     file << "ets2_home_dir=" << config_.ets2_home_dir << "\n";
     file << "ats_home_dir=" << config_.ats_home_dir << "\n";
+    for (const auto& [key, value] : preserved) {
+        file << key << "=" << value << "\n";
+    }
     file.flush();
 
     return file.good();
@@ -450,6 +511,18 @@ void ConfigManager::SetToggleControllerBind(const std::string& bind, const std::
     std::lock_guard<std::mutex> lock(mutex_);
     config_.toggle_controller_bind = Trim(bind);
     config_.toggle_controller_label = Trim(label);
+}
+
+void ConfigManager::SetRadioPttHotkey(int vk, int mod) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    config_.radio_ptt_vk = (vk > 0 && vk < 256) ? vk : 0x56;
+    config_.radio_ptt_mod = mod & 0x7;
+}
+
+void ConfigManager::SetRadioPttControllerBind(const std::string& bind, const std::string& label) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    config_.radio_ptt_controller_bind = Trim(bind);
+    config_.radio_ptt_controller_label = Trim(label);
 }
 
 bool ConfigManager::ReloadIfModified() {

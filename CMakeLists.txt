@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.20)
 # Enable MSVC_RUNTIME_LIBRARY target property support (CMP0091)
 cmake_policy(SET CMP0091 NEW)
 
-project(NismaraTracker VERSION 1.0.6 LANGUAGES C CXX)
+project(NismaraTracker VERSION 1.0.8 LANGUAGES C CXX)
 
 # Enforce 64-bit target architecture
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
@@ -61,12 +61,15 @@ set(NISMARA_SOURCES
     src/core/discord_rpc.cpp
     src/core/server_detector.cpp
     src/core/profile_validator.cpp
+    src/core/radio_link.cpp
+    src/core/storing_link.cpp
     src/core/scs_callbacks.cpp
     src/hooks/dx11_hook.cpp
     src/hooks/wndproc_hook.cpp
     src/hooks/controller_hotkey.cpp
     src/ui/texture_manager.cpp
     src/ui/tablet_gui.cpp
+    src/ui/cabin_hud.cpp
     src/ui/web_surface_bridge.cpp
 )
 

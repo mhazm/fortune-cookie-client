@@ -1,6 +1,8 @@
 #include "hooks/controller_hotkey.hpp"
+#include "core/companion_gate.hpp"
 #include "core/config_manager.hpp"
 #include "core/logger.hpp"
+#include "core/radio_link.hpp"
 #include "hooks/wndproc_hook.hpp"
 
 #include <windows.h>
@@ -197,6 +199,13 @@ void ControllerHotkey::Shutdown() {
 
 void ControllerHotkey::StartCapture(int timeout_ms) {
     capture_deadline_ms_.store(NowSteadyMs() + std::max(1500, timeout_ms));
+    radio_capturing_.store(false);
+    capturing_.store(true);
+}
+
+void ControllerHotkey::StartRadioCapture(int timeout_ms) {
+    capture_deadline_ms_.store(NowSteadyMs() + std::max(1500, timeout_ms));
+    radio_capturing_.store(true);
     capturing_.store(true);
 }
 
@@ -263,8 +272,10 @@ void ControllerHotkey::WorkerLoop() {
             const bool is_cap = capturing_.load();
 
             if (is_cap) {
+                const bool capture_radio = radio_capturing_.load();
                 if (NowSteadyMs() > capture_deadline_ms_.load()) {
                     capturing_.store(false);
+                    radio_capturing_.store(false);
                     capture_initialized = false;
                     std::this_thread::sleep_for(std::chrono::milliseconds(50));
                     continue;
@@ -290,10 +301,15 @@ void ControllerHotkey::WorkerLoop() {
                         const WORD single = static_cast<WORD>(newly & (~newly + 1));
                         const std::string bind = "xinput:" + FormatHex4(single);
                         const std::string label = XInputButtonLabel(single);
-                        core::ConfigManager::Instance().SetToggleControllerBind(bind, label);
+                        if (capture_radio) {
+                            core::ConfigManager::Instance().SetRadioPttControllerBind(bind, label);
+                        } else {
+                            core::ConfigManager::Instance().SetToggleControllerBind(bind, label);
+                        }
                         core::ConfigManager::Instance().Save();
                         core::Logger::Instance().Info("INPUT", "Captured controller bind: " + bind + " (" + label + ")");
                         capturing_.store(false);
+                        radio_capturing_.store(false);
                         capture_initialized = false;
                         was_pressed = true; // prevent immediate toggle on same press
                         captured = true;
@@ -318,10 +334,15 @@ void ControllerHotkey::WorkerLoop() {
                                     const std::string dev_label =
                                         CleanDeviceLabel(cur_j[i].vid, cur_j[i].pid, cur_j[i].name);
                                     const std::string label = dev_label + " • Tombol " + std::to_string(btn_num);
-                                    core::ConfigManager::Instance().SetToggleControllerBind(bind, label);
+                                    if (capture_radio) {
+                                        core::ConfigManager::Instance().SetRadioPttControllerBind(bind, label);
+                                    } else {
+                                        core::ConfigManager::Instance().SetToggleControllerBind(bind, label);
+                                    }
                                     core::ConfigManager::Instance().Save();
                                     core::Logger::Instance().Info("INPUT", "Captured steering/joy bind: " + bind + " (" + label + ")");
                                     capturing_.store(false);
+                                    radio_capturing_.store(false);
                                     capture_initialized = false;
                                     was_pressed = true;
                                     captured = true;
@@ -337,6 +358,22 @@ void ControllerHotkey::WorkerLoop() {
             }
 
             capture_initialized = false;
+            if (!core::IsCompanionAppRunning()) {
+                core::RadioLink::Instance().SetControllerPtt(false);
+                was_pressed = false;
+                std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                continue;
+            }
+
+            // Radio PTT on gamepad / steering wheel (hold to talk).
+            {
+                const std::string ptt_bind =
+                    core::ConfigManager::Instance().GetConfig().radio_ptt_controller_bind;
+                const bool ptt_down =
+                    !ptt_bind.empty() && IsCurrentProcessForeground() && IsBindPressedNow(ptt_bind);
+                core::RadioLink::Instance().SetControllerPtt(ptt_down);
+            }
+
             const std::string bind = core::ConfigManager::Instance().GetConfig().toggle_controller_bind;
             if (bind.empty()) {
                 was_pressed = false;

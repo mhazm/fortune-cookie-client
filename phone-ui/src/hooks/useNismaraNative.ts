@@ -27,6 +27,14 @@ declare global {
       startControllerCapture?: () => void;
       cancelControllerCapture?: () => void;
       clearControllerBind?: () => void;
+      startRadioPttCapture?: () => void;
+      startRadioControllerCapture?: () => void;
+      cancelRadioPttCapture?: () => void;
+      resetRadioPtt?: () => void;
+      setRadioCommand?: (json: string) => void;
+      sendStoringCommand?: (json: string) => void;
+      toggleCabinHud?: () => void;
+      startCabinHudEdit?: () => void;
       on?: (event: string, callback: (data: string) => void) => void;
     };
   }
@@ -194,6 +202,23 @@ export function useNismaraNative() {
     if (window.nismara?.setWallpaper) window.nismara.setWallpaper(presetIdx);
   };
 
+  const setRadioCommand = (command: Record<string, unknown>) => {
+    if (window.nismara?.setRadioCommand) {
+      window.nismara.setRadioCommand(JSON.stringify(command));
+    }
+  };
+
+  const sendStoringCommand = (command: Record<string, unknown>) => {
+    if (window.nismara?.sendStoringCommand) {
+      window.nismara.sendStoringCommand(JSON.stringify(command));
+    }
+  };
+
+  const startRadioPttCapture = () => window.nismara?.startRadioPttCapture?.();
+  const startRadioControllerCapture = () => window.nismara?.startRadioControllerCapture?.();
+  const cancelRadioPttCapture = () => window.nismara?.cancelRadioPttCapture?.();
+  const resetRadioPtt = () => window.nismara?.resetRadioPtt?.();
+
   return {
     telemetry,
     isUltralight,
@@ -205,5 +230,11 @@ export function useNismaraNative() {
     payPenalty,
     useTicket,
     setWallpaper,
+    setRadioCommand,
+    sendStoringCommand,
+    startRadioPttCapture,
+    startRadioControllerCapture,
+    cancelRadioPttCapture,
+    resetRadioPtt,
   };
 }

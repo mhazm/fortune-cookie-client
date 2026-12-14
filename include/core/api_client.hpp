@@ -27,7 +27,9 @@ struct JobStartRequest {
     std::string source_city{};
     std::string destination_city{};
     std::string source_company{};
+    std::string source_company_id{};
     std::string destination_company{};
+    std::string destination_company_id{};
     std::string cargo_id{};
     std::string cargo_name{};
     float cargo_mass_tons{0.0f};
@@ -146,6 +148,8 @@ struct JobCheckpointRequest {
 
 struct LiveTelemetryRequest {
     std::string game_id{"1"};
+    std::string map_id{};
+    std::string map_name{};
     std::string job_id{};
     std::string fleet_number{};
     std::string job_category{"truck"};

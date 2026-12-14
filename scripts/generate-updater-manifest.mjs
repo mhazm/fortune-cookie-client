@@ -78,8 +78,29 @@ const appImageSig = appImage ? `${appImage}.sig` : null;
 const debFile = findBySuffix(".deb");
 const dllFile = files.find((f) => path.basename(f).toLowerCase() === "nismaratracker.dll");
 
-const urlFor = (filePath) =>
-  `${baseUrl}/${encodeURIComponent(tag)}/${encodeURIComponent(path.basename(filePath))}`;
+// Single-slot storage: every release REPLACES the files under /latest/ (no per-version folders on R2).
+// The `?v=<version>` query makes each release URL unique so Cloudflare never serves a stale cached
+// binary whose bytes would not match the signature inside latest.json.
+const STABLE_NAMES = {
+  setup: "Nismara-Companion-Setup.exe",
+  msi: "Nismara-Companion-Setup.msi",
+  appimage: "Nismara-Companion.AppImage",
+  deb: "Nismara-Companion_amd64.deb",
+  dll: "NismaraTracker.dll",
+};
+
+const latestUrl = (stableName) =>
+  `${baseUrl}/latest/${encodeURIComponent(stableName)}?v=${encodeURIComponent(version)}`;
+
+const urlFor = (filePath) => {
+  const lower = path.basename(filePath).toLowerCase();
+  if (lower.endsWith("-setup.exe")) return latestUrl(STABLE_NAMES.setup);
+  if (lower.endsWith(".msi")) return latestUrl(STABLE_NAMES.msi);
+  if (lower.endsWith(".appimage")) return latestUrl(STABLE_NAMES.appimage);
+  if (lower.endsWith(".deb")) return latestUrl(STABLE_NAMES.deb);
+  if (lower === "nismaratracker.dll") return latestUrl(STABLE_NAMES.dll);
+  return latestUrl(path.basename(filePath));
+};
 
 const platforms = {};
 
@@ -139,9 +160,9 @@ const versionMetadata = {
     plugin_dll: dllFile ? urlFor(dllFile) : null,
   },
   stable_latest: {
-    windows_setup: nsisExe ? `${baseUrl}/latest/Nismara-Companion-Setup.exe` : null,
-    linux_appimage: appImage ? `${baseUrl}/latest/Nismara-Companion.AppImage` : null,
-    plugin_dll: dllFile ? `${baseUrl}/latest/NismaraTracker.dll` : null,
+    windows_setup: nsisExe ? `${baseUrl}/latest/${STABLE_NAMES.setup}` : null,
+    linux_appimage: appImage ? `${baseUrl}/latest/${STABLE_NAMES.appimage}` : null,
+    plugin_dll: dllFile ? `${baseUrl}/latest/${STABLE_NAMES.dll}` : null,
   },
 };
 

@@ -36,6 +36,10 @@ struct HardcoreProfileStatus {
     bool has_forbidden_mods{false};
     std::vector<std::string> forbidden_mods{};
 
+    // Detected map mod identity (empty when no map mod is mounted)
+    std::string detected_map_id{};
+    std::string detected_map_name{};
+
     // Diagnostic path of the active profile's config_local.cfg read during scan
     std::string active_config_local_path{};
 

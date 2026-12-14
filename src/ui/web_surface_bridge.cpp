@@ -17,10 +17,14 @@
 #include "core/client_security.hpp"
 #include "core/logger.hpp"
 #include "core/profile_validator.hpp"
+#include "core/radio_link.hpp"
+#include "core/storing_link.hpp"
 #include "core/telemetry_state.hpp"
 #include "core/api_client.hpp"
+#include "hooks/dx11_hook.hpp"
 #include "hooks/wndproc_hook.hpp"
 #include "hooks/controller_hotkey.hpp"
+#include "ui/cabin_hud.hpp"
 #include "ui/tablet_gui.hpp"
 #include "ui/texture_manager.hpp"
 
@@ -707,6 +711,15 @@ void WebSurfaceBridge::DispatchTelemetry() {
         j["company_src"] = snap.origin_company;
         j["city_dst"] = snap.destination_city;
         j["company_dst"] = snap.destination_company;
+        j["company_rep_available"] = snap.company_rep_available;
+        j["company_rep_score"] = snap.company_rep_score;
+        j["company_rep_tier"] = snap.company_rep_tier;
+        j["company_rep_tier_label"] = snap.company_rep_tier_label;
+        j["company_rep_bonus_pct"] = snap.company_rep_bonus_pct;
+        j["company_rep_source_name"] = snap.company_rep_source_name;
+        j["company_rep_source_score"] = snap.company_rep_source_score;
+        j["company_rep_dest_name"] = snap.company_rep_dest_name;
+        j["company_rep_dest_score"] = snap.company_rep_dest_score;
         j["distance_km"] = driven_km;
         j["planned_distance_km"] = snap.planned_distance_km;
         j["nav_distance_km"] = snap.navigation_distance_m / 1000.0f;
@@ -883,13 +896,49 @@ void WebSurfaceBridge::DispatchTelemetry() {
         j["toggle_hotkey_label"] = core::ConfigManager::FormatHotkeyLabel(cfg.toggle_hotkey_vk, cfg.toggle_hotkey_mod);
         j["toggle_controller_bind"] = cfg.toggle_controller_bind;
         j["toggle_controller_label"] = cfg.toggle_controller_label;
+        j["radio_ptt_vk"] = cfg.radio_ptt_vk;
+        j["radio_ptt_mod"] = cfg.radio_ptt_mod;
+        j["radio_ptt_label"] = core::ConfigManager::FormatHotkeyLabel(cfg.radio_ptt_vk, cfg.radio_ptt_mod);
+        j["radio_ptt_controller_bind"] = cfg.radio_ptt_controller_bind;
+        j["radio_ptt_controller_label"] = cfg.radio_ptt_controller_label;
+        j["radio_ptt_capture_active"] =
+            hooks::WndProcHook::Instance().IsCapturingRadioKeyboard() ||
+            hooks::ControllerHotkey::Instance().IsCapturingRadio();
+        {
+            const auto radio = core::RadioLink::Instance().GetState();
+            j["radio_running"] = radio.running;
+            j["radio_connected"] = radio.connected;
+            j["radio_transmitting"] = radio.transmitting;
+            j["radio_volume"] = radio.volume;
+            j["radio_channel"] = radio.channel;
+            {
+                std::string joined;
+                for (const auto& speaker : radio.speakers) {
+                    if (!joined.empty()) joined += ", ";
+                    joined += speaker;
+                }
+                j["radio_speakers"] = joined;
+            }
+            j["radio_input_device"] = radio.input_device;
+            j["radio_output_device"] = radio.output_device;
+            {
+                nlohmann::json in_arr = nlohmann::json::array();
+                for (const auto& device : radio.input_devices) in_arr.push_back(device);
+                j["radio_input_devices"] = in_arr;
+                nlohmann::json out_arr = nlohmann::json::array();
+                for (const auto& device : radio.output_devices) out_arr.push_back(device);
+                j["radio_output_devices"] = out_arr;
+            }
+        }
         j["keyboard_capture_active"] = hooks::WndProcHook::Instance().IsCapturingKeyboard();
         j["controller_capture_active"] = hooks::ControllerHotkey::Instance().IsCapturing();
+        j["cabin_hud_enabled"] = CabinHud::Instance().IsEnabled();
+        j["cabin_hud_edit_mode"] = CabinHud::Instance().IsEditMode();
         j["driver_token"] = core::security::MaskTokenPreview(cfg.driver_token);
         j["has_driver_token"] = !cfg.driver_token.empty();
         j["api_base_url"] = "Nismara Official Cloud (Secured)";
 #ifndef NISMARA_VERSION
-#define NISMARA_VERSION "1.0.6-beta"
+#define NISMARA_VERSION "1.0.8-beta"
 #endif
         j["plugin_version"] = NISMARA_VERSION;
         j["os_version"] = std::string("Nismara OS v") + NISMARA_VERSION;
@@ -993,6 +1042,17 @@ void WebSurfaceBridge::DispatchTelemetry() {
         g_obj["next_payment_date"] = account.garage.next_payment_date;
         j["garage"] = g_obj;
 
+        // Storing Unit Division Access & Live IPC State
+        j["storing_can_access"] = account.storing_can_access;
+        j["storing_tier"] = account.storing_tier;
+        j["storing_open_count"] = account.storing_open_count;
+        j["storing_has_active"] = account.storing_has_active;
+        if (account.storing_can_access) {
+            j["storing_state"] = core::StoringLink::Instance().GetStateJson();
+        } else {
+            j["storing_state"] = nlohmann::json::object();
+        }
+
         std::string json_str = j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
         impl_->api->Emit("telemetry", json_str);
     } catch (const std::exception& ex) {
@@ -1052,6 +1112,13 @@ void WebSurfaceBridge::RegisterNativeBindings() {
         const auto hc_status = core::ProfileValidator::ScanProfileSettings(game_docs);
         core::TelemetryState::Instance().Write([&hc_status](core::TelemetrySnapshot& s) {
             s.hardcore_profile_scanned = true;
+            if (!hc_status.active_config_local_path.empty()) {
+                std::error_code ec;
+                const auto p = std::filesystem::path(hc_status.active_config_local_path).parent_path();
+                if (!p.empty() && std::filesystem::exists(p, ec)) {
+                    s.active_profile_dir = p.string();
+                }
+            }
             s.hc_traffic_ok = hc_status.traffic_ok;
             s.hc_fatigue_ok = hc_status.fatigue_ok;
             s.hc_police_ok = hc_status.police_ok;
@@ -1084,8 +1151,7 @@ void WebSurfaceBridge::RegisterNativeBindings() {
         }
     }, js::Param("colorIdx"));
 
-    impl_->api->Bind("setWallpaperSpec", [](std::string target, std::string spec) {
-        const bool apply_lock = (target == "both" || target == "lock");
+    impl_->api->Bind("setWallpaperSpec", [](std::string target, std::string spec) {        const bool apply_lock = (target == "both" || target == "lock");
         const bool apply_home = (target == "both" || target == "home");
         if (apply_lock) {
             core::ConfigManager::Instance().SetLockscreenWallpaper(spec);
@@ -1102,6 +1168,41 @@ void WebSurfaceBridge::RegisterNativeBindings() {
         const bool apply_home = (target == "both" || target == "home");
         core::ApiClient::Instance().DownloadWallpaperFromUrlAsync(url, apply_lock, apply_home);
     }, js::Param("url"), js::Param("target"));
+
+    impl_->api->Bind("setRadioCommand", [](std::string json) {
+        const auto parsed = nlohmann::json::parse(json, nullptr, false);
+        if (parsed.is_discarded() || !parsed.is_object()) return;
+        auto& radio = core::RadioLink::Instance();
+        if (parsed.contains("volume") && parsed["volume"].is_number()) {
+            radio.SetVolume(parsed["volume"].get<float>());
+        }
+        if (parsed.contains("channel") && parsed["channel"].is_string()) {
+            radio.SetChannel(parsed["channel"].get<std::string>());
+        }
+        if (parsed.contains("inputDevice") && parsed["inputDevice"].is_string()) {
+            radio.SetInputDevice(parsed["inputDevice"].get<std::string>());
+        }
+        if (parsed.contains("outputDevice") && parsed["outputDevice"].is_string()) {
+            radio.SetOutputDevice(parsed["outputDevice"].get<std::string>());
+        }
+        if (parsed.contains("running") && parsed["running"].is_boolean()) {
+            radio.SetRunning(parsed["running"].get<bool>());
+        }
+    }, js::Param("json"));
+
+    impl_->api->Bind("sendStoringCommand", [](std::string json) {
+        core::StoringLink::Instance().SendCommandJson(json);
+    }, js::Param("json"));
+
+    impl_->api->Bind("toggleCabinHud", []() {
+        CabinHud::Instance().ToggleEnabled();
+    });
+
+    impl_->api->Bind("startCabinHudEdit", []() {
+        TabletGui::Instance().SetVisible(false);
+        CabinHud::Instance().SetEditMode(true);
+        hooks::Dx11Hook::Instance().OnOverlayVisibilityChanged(true);
+    });
 
     impl_->api->Bind("requestClipboardText", [this]() {
         const std::string text = ReadClipboardTextUtf8();
@@ -1158,6 +1259,29 @@ void WebSurfaceBridge::RegisterNativeBindings() {
     impl_->api->Bind("clearControllerBind", []() {
         hooks::ControllerHotkey::Instance().CancelCapture();
         core::ConfigManager::Instance().SetToggleControllerBind("", "");
+        core::ConfigManager::Instance().Save();
+    });
+
+    impl_->api->Bind("startRadioPttCapture", []() {
+        hooks::ControllerHotkey::Instance().CancelCapture();
+        hooks::WndProcHook::Instance().StartRadioKeyboardCapture();
+    });
+
+    impl_->api->Bind("startRadioControllerCapture", []() {
+        hooks::WndProcHook::Instance().CancelRadioKeyboardCapture();
+        hooks::ControllerHotkey::Instance().StartRadioCapture(6000);
+    });
+
+    impl_->api->Bind("cancelRadioPttCapture", []() {
+        hooks::WndProcHook::Instance().CancelRadioKeyboardCapture();
+        hooks::ControllerHotkey::Instance().CancelCapture();
+    });
+
+    impl_->api->Bind("resetRadioPtt", []() {
+        hooks::WndProcHook::Instance().CancelRadioKeyboardCapture();
+        hooks::ControllerHotkey::Instance().CancelCapture();
+        core::ConfigManager::Instance().SetRadioPttHotkey(0x56, 0);
+        core::ConfigManager::Instance().SetRadioPttControllerBind("", "");
         core::ConfigManager::Instance().Save();
     });
 

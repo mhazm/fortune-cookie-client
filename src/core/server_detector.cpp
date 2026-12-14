@@ -1,4 +1,5 @@
 #include "core/server_detector.hpp"
+#include "core/companion_gate.hpp"
 #include "core/config_manager.hpp"
 #include "core/logger.hpp"
 #include "core/telemetry_state.hpp"
@@ -288,6 +289,9 @@ void ServerDetector::WorkerLoop() {
 }
 
 void ServerDetector::PerformScan() {
+    if (!IsCompanionAppRunning()) {
+        return;
+    }
     bool has_truckersmp_dll = false;
     bool has_haulmp_dll = false;
     bool has_steam_net_dll = false;
@@ -451,37 +455,80 @@ void ServerDetector::PerformScan() {
     const NetworkInspectResult net_info = InspectProcessNetworkSockets();
 
     // 5. Read TruckersMP Server Name ONLY when TruckersMP DLL is actually loaded in this process!
-    std::string tmp_server_name = "TruckersMP Network";
+    // Prefer `chat_*` logs because TruckersMP writes `[Global] [hh:mm:ss] Connecting to Simulation 1 server...`
+    // in `chat_YYYY_MM_DD_log.txt`, while `client_*` only logs raw IP:port and `log_spawning_*` has no server name.
+    std::string tmp_server_name{};
     if ((has_truckersmp_dll || cmd_has_truckersmp || log_trucky_says_tmp) && !docs_dir.empty()) {
         const std::filesystem::path tmp_log_dir = docs_dir / (is_ats ? L"ATSMP" : L"ETS2MP") / L"logs";
         std::error_code ec;
         if (std::filesystem::exists(tmp_log_dir, ec)) {
-            std::filesystem::path newest_log;
-            std::filesystem::file_time_type newest_time{};
+            std::filesystem::path newest_chat_log;
+            std::filesystem::file_time_type newest_chat_time{};
+            std::filesystem::path newest_any_txt;
+            std::filesystem::file_time_type newest_any_time{};
             for (const auto& entry : std::filesystem::directory_iterator(tmp_log_dir, ec)) {
-                if (entry.is_regular_file()) {
-                    const auto ftime = entry.last_write_time(ec);
-                    if (newest_log.empty() || ftime > newest_time) {
-                        newest_time = ftime;
-                        newest_log = entry.path();
+                if (!entry.is_regular_file()) {
+                    continue;
+                }
+                const std::string fname_low = ToLowerAscii(WideToUtf8(entry.path().filename().wstring()));
+                const auto ftime = entry.last_write_time(ec);
+                if (fname_low.rfind("chat_", 0) == 0) {
+                    if (newest_chat_log.empty() || ftime > newest_chat_time) {
+                        newest_chat_time = ftime;
+                        newest_chat_log = entry.path();
+                    }
+                } else if (fname_low.size() >= 4 && fname_low.compare(fname_low.size() - 4, 4, ".txt") == 0) {
+                    if (newest_any_txt.empty() || ftime > newest_any_time) {
+                        newest_any_time = ftime;
+                        newest_any_txt = entry.path();
                     }
                 }
             }
-            if (!newest_log.empty()) {
-                const std::string tmp_tail = ReadFileTailShared(newest_log, 32768);
+
+            const std::filesystem::path target_log = !newest_chat_log.empty() ? newest_chat_log : newest_any_txt;
+            if (!target_log.empty()) {
+                const std::string tmp_tail = ReadFileTailShared(target_log, 32768);
                 std::istringstream iss(tmp_tail);
                 std::string line;
                 while (std::getline(iss, line)) {
-                    const std::string low = ToLowerAscii(line);
-                    if (low.find("connecting to") != std::string::npos ||
-                        low.find("connected to") != std::string::npos) {
-                        std::string cleaned = TrimWhitespace(line);
-                        // Strip leading timestamp "[hh:mm:ss] " if present
-                        const auto close_bracket = cleaned.find("] ");
-                        if (close_bracket != std::string::npos && close_bracket < 14) {
-                            cleaned = cleaned.substr(close_bracket + 2);
-                        }
-                        tmp_server_name = cleaned;
+                    const std::string trimmed = TrimWhitespace(line);
+                    const std::string low = ToLowerAscii(trimmed);
+
+                    size_t pos = low.find("connecting to ");
+                    size_t prefix_len = 14;
+                    if (pos == std::string::npos) {
+                        pos = low.find("connected to ");
+                        prefix_len = 13;
+                    }
+                    if (pos == std::string::npos) {
+                        continue;
+                    }
+
+                    std::string extracted = TrimWhitespace(trimmed.substr(pos + prefix_len));
+                    // Strip trailing dots/ellipsis (e.g. "Simulation 1 server...")
+                    while (!extracted.empty() && (extracted.back() == '.' || extracted.back() == ' ')) {
+                        extracted.pop_back();
+                    }
+                    // Strip trailing " server" suffix (case-insensitive)
+                    const std::string ext_low = ToLowerAscii(extracted);
+                    if (ext_low.size() > 7 && ext_low.compare(ext_low.size() - 7, 7, " server") == 0) {
+                        extracted = TrimWhitespace(extracted.substr(0, extracted.size() - 7));
+                    }
+
+                    const std::string final_low = ToLowerAscii(extracted);
+                    // Ignore raw IP:port endpoints (e.g. "51.210.228.154:42703") or generic SDK lines ("a truckersmp")
+                    const bool looks_like_ip_port =
+                        !extracted.empty() &&
+                        std::isdigit(static_cast<unsigned char>(extracted[0])) &&
+                        extracted.find(':') != std::string::npos &&
+                        extracted.find('.') != std::string::npos;
+
+                    if (!extracted.empty() &&
+                        !looks_like_ip_port &&
+                        final_low != "a truckersmp" &&
+                        final_low != "truckersmp" &&
+                        final_low != "server") {
+                        tmp_server_name = extracted;
                     }
                 }
             }
@@ -509,7 +556,10 @@ void ServerDetector::PerformScan() {
         }
     } else if (has_truckersmp_dll || cmd_has_truckersmp || log_trucky_says_tmp) {
         final_mode = "TruckersMP";
-        final_name = (tmp_server_name == "TruckersMP Server") ? "" : tmp_server_name;
+        final_name =
+            (tmp_server_name == "TruckersMP Server" || tmp_server_name == "TruckersMP Network")
+                ? ""
+                : tmp_server_name;
         if (has_truckersmp_dll) {
             final_source = "DLL Injected: " + detected_tmp_dll_name;
         } else {

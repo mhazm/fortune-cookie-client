@@ -1,6 +1,6 @@
 [package]
 name = "nismara-companion"
-version = "1.0.7-beta"
+version = "1.0.8-beta"
 description = "Nismara Companion Desktop App for ETS2 & ATS"
 authors = ["Nismara Transport"]
 edition = "2024"
@@ -20,6 +20,15 @@ tauri-plugin-process = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rfd = "0.15"
+bytes = "1"
+cpal = "0.18"
+mumble-client-protocol = "0.4"
+opus = "0.4"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net"] }
+rcgen = "0.14.12"
+aes = "0.8"
+cbc = "0.1"
+flate2 = "1"
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri-plugin-single-instance = "2"

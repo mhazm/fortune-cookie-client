@@ -360,7 +360,7 @@ jobs:
           cat release-manifests/latest.json
           cat release-manifests/version.json
 
-      - name: Upload versioned binaries & manifests to Cloudflare R2
+      - name: Upload binaries (replace /latest/) & manifests to Cloudflare R2
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
@@ -372,39 +372,38 @@ jobs:
         run: |
           set -euo pipefail
           ENDPOINT="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
+          CACHE="public, max-age=300, must-revalidate"
 
-          # 1. Upload immutable versioned artifacts under /<tag>/
-          find release-staging -type f | while IFS= read -r file; do
-            fname=$(basename "$file")
-            echo "Uploading ${RELEASE_TAG}/${fname} ..."
-            aws s3 cp "$file" "s3://${R2_BUCKET}/${RELEASE_TAG}/${fname}" \
-              --endpoint-url "$ENDPOINT" \
-              --cache-control "public, max-age=31536000, immutable"
-          done
+          put_latest() {
+            # $1 = local file, $2 = stable object name under /latest/
+            if [ -n "${1:-}" ] && [ -f "$1" ]; then
+              echo "Replacing latest/$2 <- $(basename "$1")"
+              aws s3 cp "$1" "s3://${R2_BUCKET}/latest/$2" \
+                --endpoint-url "$ENDPOINT" \
+                --cache-control "$CACHE"
+              return 0
+            fi
+            return 1
+          }
 
-          # 2. Update stable convenience download links under /latest/
-          SETUP_EXE=$(find release-staging/windows -maxdepth 1 -name '*-setup.exe' | head -n 1)
-          if [ -n "$SETUP_EXE" ]; then
-            aws s3 cp "$SETUP_EXE" "s3://${R2_BUCKET}/latest/Nismara-Companion-Setup.exe" \
-              --endpoint-url "$ENDPOINT" \
-              --cache-control "public, max-age=300, must-revalidate"
-          fi
-
-          DLL_FILE="release-staging/windows/NismaraTracker.dll"
-          if [ -f "$DLL_FILE" ]; then
-            aws s3 cp "$DLL_FILE" "s3://${R2_BUCKET}/latest/NismaraTracker.dll" \
-              --endpoint-url "$ENDPOINT" \
-              --cache-control "public, max-age=300, must-revalidate"
-          fi
-
+          # 1. Single-slot storage: overwrite fixed names under /latest/ (no per-version folders).
+          #    Signatures are embedded in latest.json, so .sig files are not uploaded.
+          SETUP_EXE=$(find release-staging/windows -maxdepth 1 -name '*-setup.exe' | head -n 1 || true)
+          MSI_FILE=$(find release-staging -type f -name '*.msi' | head -n 1 || true)
           APPIMAGE=$(find release-staging -type f -name '*.AppImage' | head -n 1 || true)
-          if [ -n "$APPIMAGE" ]; then
-            aws s3 cp "$APPIMAGE" "s3://${R2_BUCKET}/latest/Nismara-Companion.AppImage" \
-              --endpoint-url "$ENDPOINT" \
-              --cache-control "public, max-age=300, must-revalidate"
+          DEB_FILE=$(find release-staging -type f -name '*.deb' | head -n 1 || true)
+
+          put_latest "$SETUP_EXE" "Nismara-Companion-Setup.exe"
+          put_latest "release-staging/windows/NismaraTracker.dll" "NismaraTracker.dll" || true
+          put_latest "$APPIMAGE" "Nismara-Companion.AppImage" || true
+          put_latest "$DEB_FILE" "Nismara-Companion_amd64.deb" || true
+
+          # Pre-release builds (-beta) have no MSI: remove any stale MSI so the website never offers an old one.
+          if ! put_latest "$MSI_FILE" "Nismara-Companion-Setup.msi"; then
+            aws s3 rm "s3://${R2_BUCKET}/latest/Nismara-Companion-Setup.msi" --endpoint-url "$ENDPOINT" || true
           fi
 
-          # 3. Publish uncached Tauri updater manifests LAST (atomic flip)
+          # 2. Publish uncached Tauri updater manifests LAST (atomic flip)
           aws s3 cp "release-manifests/version.json" "s3://${R2_BUCKET}/version.json" \
             --endpoint-url "$ENDPOINT" \
             --content-type "application/json" \
@@ -416,6 +415,17 @@ jobs:
             --cache-control "no-cache, max-age=0, must-revalidate"
 
           echo "Published ${RELEASE_TAG} to ${R2_PUBLIC_BASE_URL}/latest.json"
+
+          # 3. Remove legacy per-version folders (v1.0.5-beta/, v1.0.7-beta/, ...) to save R2 storage.
+          #    Runs AFTER latest.json points to /latest/, so no updater still references them.
+          aws s3 ls "s3://${R2_BUCKET}/" --endpoint-url "$ENDPOINT" \
+            | awk '$1 == "PRE" { print $2 }' \
+            | { grep -E '^v[0-9]+\.[0-9]+\.[0-9]+' || true; } \
+            | while IFS= read -r prefix; do
+                [ -n "$prefix" ] || continue
+                echo "Deleting legacy folder ${prefix} ..."
+                aws s3 rm "s3://${R2_BUCKET}/${prefix}" --recursive --endpoint-url "$ENDPOINT" || true
+              done
 
       - name: Upload generated manifests for optional GitHub bridge
         if: ${{ inputs.publish_github_bridge == true }}

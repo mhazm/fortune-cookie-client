@@ -475,6 +475,32 @@ HardcoreProfileStatus ProfileValidator::ScanProfileSettings(const std::filesyste
                 "unlimited money", "easy money", "economy mod"
             };
 
+            // Conservative map-mod fingerprints. A false positive only hides a
+            // driver from the canvas (they still appear as online presence), so
+            // only well-known map package names are listed here.
+            struct MapModKeyword {
+                const char* keyword;
+                const char* id;
+                const char* name;
+            };
+            static const MapModKeyword mapModKeywords[] = {
+                {"promods", "promods", "ProMods"},
+                {"rusmap", "rusmap", "RusMap"},
+                {"roextended", "roextended", "RoExtended"},
+                {"southern region", "srm", "Southern Region"},
+                {"great steppe", "great_steppe", "Great Steppe"},
+                {"project balkans", "balkans", "Project Balkans"},
+                {"poland rebuilding", "poland_rebuilding", "Poland Rebuilding"},
+                {"red sea", "red_sea", "Red Sea"},
+                {"sibirmap", "sibirmap", "SibirMap"},
+                {"volga", "volga", "Volga Map"},
+                {"grand utopia", "grand_utopia", "Grand Utopia"},
+                {"eurafrica", "eurafrica", "Eurafrica"},
+                {"maghreb", "maghreb", "Maghreb Map"},
+                {"indonesia map", "indonesia", "Indonesia Map"},
+                {"jrr map", "jrr", "JRR Map"},
+            };
+
             // Determine whether game.log.txt was modified AFTER profile config.cfg (meaning console overrides may be newer)
             std::error_code ec;
             const auto logTime = std::filesystem::last_write_time(logPath, ec);
@@ -490,6 +516,8 @@ HardcoreProfileStatus ProfileValidator::ScanProfileSettings(const std::filesyste
                     line.find("New profile selected") != std::string::npos) {
                     status.has_forbidden_mods = false;
                     status.forbidden_mods.clear();
+                    status.detected_map_id.clear();
+                    status.detected_map_name.clear();
                 }
 
                 // Apply cvar lines from game.log.txt only if profile config.cfg wasn't present, or for console commands / newer log overrides
@@ -516,6 +544,18 @@ HardcoreProfileStatus ProfileValidator::ScanProfileSettings(const std::filesyste
                     line.find("[zipfs]") != std::string::npos ||
                     line.find("[hashfs]") != std::string::npos) {
                     std::string lowerLine = ToLowerAscii(line);
+
+                    for (const auto& mapKw : mapModKeywords) {
+                        if (lowerLine.find(mapKw.keyword) == std::string::npos) continue;
+                        if (status.detected_map_id.empty()) {
+                            status.detected_map_id = mapKw.id;
+                            status.detected_map_name = mapKw.name;
+                        } else if (status.detected_map_name.find(mapKw.name) == std::string::npos) {
+                            status.detected_map_name += " + ";
+                            status.detected_map_name += mapKw.name;
+                        }
+                    }
+
                     for (const auto& kw : forbiddenKeywords) {
                         if (lowerLine.find(kw) != std::string::npos) {
                             status.has_forbidden_mods = true;

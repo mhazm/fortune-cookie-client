@@ -184,6 +184,12 @@ struct DriverAccountProfile {
 
     // Public Discord Application Client ID for In-Game Rich Presence (from /api/tracker/me)
     std::string discord_rpc_client_id{};
+
+    // Storing Unit Division Access & Summary (from /api/tracker/me)
+    bool storing_can_access{false};
+    std::string storing_tier{"none"};
+    int32_t storing_open_count{0};
+    bool storing_has_active{false};
 };
 
 /**
@@ -241,6 +247,66 @@ struct CoachStopInfo {
 };
 
 /**
+ * @brief Lightweight cloud ongoing-job snapshot from `/api/tracker/me` (without routePath)
+ *        used to seamlessly resume a mid-trip save on a new / Warnet / DeepFreeze PC.
+ */
+struct CloudOngoingJobResume {
+    bool valid{false};
+    std::string job_id{};
+    std::string client_job_uuid{};
+    std::string game_id{"1"};
+    std::string job_category{"truck"};
+    std::string source_city{};
+    std::string destination_city{};
+    std::string cargo_id{};
+    std::string cargo_name{};
+    uint32_t planned_distance_km{0};
+    double locked_cargo_price{1.5};
+    bool is_special_contract{false};
+    bool company_rep_available{false};
+    double company_rep_score{0.0};
+    int32_t company_rep_tier{1};
+    std::string company_rep_tier_label{};
+    double company_rep_bonus_pct{0.0};
+    std::string company_rep_source_name{};
+    double company_rep_source_score{0.0};
+    std::string company_rep_dest_name{};
+    double company_rep_dest_score{0.0};
+    int64_t started_at_sec{0};
+    std::string draft_route_url{};
+    int32_t draft_route_points_count{0};
+    bool has_checkpoint{false};
+    bool hardcore_eligible_at_start{true};
+    bool hardcore_disqualified{false};
+    std::string hardcore_disqualify_reason{};
+    double driven_distance_km{0.0};
+    double fuel_used_liters{0.0};
+    float max_speed_kmh{0.0f};
+    float average_speed_kmh{0.0f};
+    float accum_vehicle_damage{0.0f};
+    float accum_trailer_damage{0.0f};
+    float accum_cargo_damage{0.0f};
+    int64_t duration_seconds{0};
+    bool sustained_race_miles{false};
+    bool sustained_invalid_stats{false};
+    float max_continuous_overspeed_sec{0.0f};
+    float max_continuous_invalid_sec{0.0f};
+    float comfort_score{100.0f};
+    float max_lateral_g{0.0f};
+    float max_braking_g{0.0f};
+    int32_t harsh_braking_count{0};
+    int32_t sharp_turn_count{0};
+    int32_t hard_accel_count{0};
+    uint32_t coach_current_stage{0};
+    uint32_t coach_total_passengers{0};
+    float coach_satisfaction{1.0f};
+    float coach_min_satisfaction{1.0f};
+    std::vector<CoachStopInfo> coach_stops{};
+    std::vector<std::pair<std::string, int64_t>> fines{};
+    std::vector<JobIncidentEvent> incidents{};
+};
+
+/**
  * @brief Thread-safe snapshot of ETS2/ATS live telemetry and active job state.
  */
 struct TelemetrySnapshot {
@@ -290,10 +356,18 @@ struct TelemetrySnapshot {
     bool motor_brake{false};
     uint32_t retarder_level{0};
     bool light_high_beam{false};
+    bool light_low_beam{false};
+    bool light_lblinker{false};
+    bool light_rblinker{false};
+    bool light_beacon{false};
     bool hazard_warning{false};
     bool differential_lock{false};
+    bool truck_lift_axle{false};
+    bool trailer_lift_axle{false};
     float cruise_control_kmh{0.0f};
     float speed_limit_kmh{0.0f};
+    float navigation_time_sec{0.0f};
+    int32_t next_rest_stop_minutes{0};
 
     // Engine, Fluids & Electrical Diagnostics
     float oil_temperature_c{0.0f};
@@ -329,8 +403,19 @@ struct TelemetrySnapshot {
     float cargo_mass_kg{0.0f};
     std::string origin_city{};
     std::string origin_company{};
+    std::string origin_company_id{};
     std::string destination_city{};
     std::string destination_company{};
+    std::string destination_company_id{};
+    bool company_rep_available{false};
+    double company_rep_score{0.0};
+    int32_t company_rep_tier{1};
+    std::string company_rep_tier_label{};
+    double company_rep_bonus_pct{0.0};
+    std::string company_rep_source_name{};
+    double company_rep_source_score{0.0};
+    std::string company_rep_dest_name{};
+    double company_rep_dest_score{0.0};
     uint32_t contract_deadline_min{0};
     uint64_t reward_payout{0};
     uint32_t planned_distance_km{0};
@@ -400,6 +485,13 @@ struct TelemetrySnapshot {
     std::string checkpoint_status{"None"};
     float checkpoint_status_timer{0.0f};
 
+    // Hybrid Cloud Resume (Warnet / DeepFreeze / Multi-PC)
+    CloudOngoingJobResume cloud_ongoing_job{};
+    bool active_job_resumed_from_cloud{false};
+    std::string active_job_draft_route_url{};
+    float last_cloud_snapshot_driven_km{0.0f};
+    int64_t last_cloud_snapshot_unix_sec{0};
+
     // Breadcrumb Polyline Route Coordinates
     std::vector<RoutePoint> job_route_points{};
     std::vector<RoutePoint> job_pending_route_points{};
@@ -463,6 +555,12 @@ struct TelemetrySnapshot {
 
     // Hardcore Profile Diagnostic Status (9 Parameters)
     bool hardcore_profile_scanned{false};
+    std::string active_profile_dir{};
+
+    // Active map identity (detected from mounted map mods in the profile)
+    std::string active_map_id{};
+    std::string active_map_name{};
+    bool is_map_mod{false};
     bool hc_traffic_ok{false};
     bool hc_fatigue_ok{false};
     bool hc_police_ok{false};
