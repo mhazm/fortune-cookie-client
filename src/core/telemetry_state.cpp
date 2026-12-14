@@ -23,13 +23,58 @@ std::string StripVehiclePrefix(const std::string& id) {
     return lower;
 }
 
-bool ContainsSubstringCaseInsensitive(const std::string& haystack, const std::string& needle) {
-    if (needle.empty() || haystack.empty()) {
+std::string NormalizeStrictName(const std::string& raw) {
+    std::string out;
+    out.reserve(raw.size());
+    bool prev_space = true;
+    for (unsigned char ch : raw) {
+        if (std::isspace(ch)) {
+            if (!prev_space) {
+                out.push_back(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push_back(static_cast<char>(std::tolower(ch)));
+            prev_space = false;
+        }
+    }
+    if (!out.empty() && out.back() == ' ') {
+        out.pop_back();
+    }
+    return out;
+}
+
+bool IsGenericModFleetId(const std::string& db_in_game_id, const std::string& active_game_id) {
+    const std::string g = ToLowerAscii(active_game_id);
+    const bool is_ats_session = (g == "ats" || g == "amtrucks" || g == "2");
+    const std::string expected_full =
+        is_ats_session ? "vehicle.generic.mod.ats" : "vehicle.generic.mod.ets2";
+    const std::string expected_short = StripVehiclePrefix(expected_full);
+    const std::string lower = ToLowerAscii(db_in_game_id);
+    const std::string short_id = StripVehiclePrefix(lower);
+    return !lower.empty() && (lower == expected_full || short_id == expected_short);
+}
+
+bool IsAnyGenericModFleetId(const std::string& db_in_game_id) {
+    const std::string lower = ToLowerAscii(db_in_game_id);
+    return lower.rfind("vehicle.generic.mod.", 0) == 0 || lower.rfind("generic.mod.", 0) == 0;
+}
+
+bool IsKnownStoreVehicleId(
+    const std::string& in_game_canonical,
+    const std::string& in_game_short,
+    const std::vector<std::string>& known_store_ids) {
+    if (in_game_canonical.empty() || known_store_ids.empty()) {
         return false;
     }
-    const std::string h = ToLowerAscii(haystack);
-    const std::string n = ToLowerAscii(needle);
-    return h.find(n) != std::string::npos;
+    for (const auto& raw_id : known_store_ids) {
+        const std::string sid = ToLowerAscii(raw_id);
+        if (sid.empty()) continue;
+        if (sid == in_game_canonical || (!in_game_short.empty() && StripVehiclePrefix(sid) == in_game_short)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool IsFleetAtsVehicle(const DriverFleetVehicle& f) {
@@ -94,14 +139,44 @@ void TelemetryState::MatchActiveFleet() {
         return;
     }
 
-    // 0. Check manual override first (useful for mod trucks or when owning multiple identical models)
+    const std::string in_game_canonical = ToLowerAscii(snap.truck_in_game_id);
+    const std::string in_game_short = StripVehiclePrefix(snap.truck_in_game_id);
+    const std::string in_game_full_title = NormalizeStrictName(snap.truck_brand + " " + snap.truck_name);
+    const std::string in_game_model_norm = NormalizeStrictName(snap.truck_name);
+    const std::string in_game_brand_norm = NormalizeStrictName(snap.truck_brand);
+    const std::string in_game_brand_id_norm = NormalizeStrictName(snap.truck_brand_id);
+    const bool has_store_catalog = !acc.known_store_in_game_ids.empty();
+    const bool is_known_store_vehicle =
+        IsKnownStoreVehicleId(in_game_canonical, in_game_short, acc.known_store_in_game_ids);
+
+    // 0. Check manual override first, but only when compatible with the actually driven vehicle
+    //    (e.g. choosing between duplicate owned units or selecting a generic mod slot for a real mod truck).
     if (!acc.manual_override_fleet_number.empty()) {
         for (size_t i = 0; i < acc.fleets.size(); ++i) {
-            if (acc.fleets[i].fleet_number == acc.manual_override_fleet_number) {
+            const auto& f = acc.fleets[i];
+            if (f.fleet_number != acc.manual_override_fleet_number) {
+                continue;
+            }
+            if (!IsFleetMatchingGame(f, snap.game_id)) {
+                break;
+            }
+            const std::string db_in_game_id = ToLowerAscii(f.in_game_id);
+            const std::string db_short_id = StripVehiclePrefix(f.in_game_id);
+            const bool is_generic_mod = IsGenericModFleetId(db_in_game_id, snap.game_id);
+            const bool exact_id_ok = !in_game_canonical.empty() && !db_in_game_id.empty() &&
+                                     !IsAnyGenericModFleetId(db_in_game_id) &&
+                                     (in_game_canonical == db_in_game_id ||
+                                      (!in_game_short.empty() && in_game_short == db_short_id));
+            const bool generic_mod_ok =
+                is_generic_mod && !in_game_canonical.empty() && (!has_store_catalog || !is_known_store_vehicle);
+            const bool missing_id_ok = in_game_canonical.empty() || db_in_game_id.empty();
+
+            if (exact_id_ok || generic_mod_ok || missing_id_ok) {
                 acc.active_fleet_index = static_cast<int>(i);
-                acc.active_fleet_match_reason = "Manual Selection (" + acc.fleets[i].fleet_number + ")";
+                acc.active_fleet_match_reason = "Manual Selection (" + f.fleet_number + ")";
                 return;
             }
+            break;
         }
     }
 
@@ -110,10 +185,6 @@ void TelemetryState::MatchActiveFleet() {
         acc.active_fleet_match_reason = "Waiting for in-game vehicle";
         return;
     }
-
-    const std::string in_game_canonical = ToLowerAscii(snap.truck_in_game_id);
-    const std::string in_game_short = StripVehiclePrefix(snap.truck_in_game_id);
-    const std::string in_game_full_title = ToLowerAscii(snap.truck_brand + " " + snap.truck_name);
 
     int best_idx = -1;
     int best_score = 0;
@@ -129,27 +200,35 @@ void TelemetryState::MatchActiveFleet() {
 
         const std::string db_in_game_id = ToLowerAscii(f.in_game_id);
         const std::string db_short_id = StripVehiclePrefix(f.in_game_id);
+        const bool is_any_generic_mod = IsAnyGenericModFleetId(db_in_game_id);
+        const bool is_game_generic_mod = IsGenericModFleetId(db_in_game_id, snap.game_id);
 
-        // Tier 1: Exact in_game_id match (e.g. "vehicle.renault.magnum" == "vehicle.renault.magnum")
-        if (!in_game_canonical.empty() && !db_in_game_id.empty()) {
+        // Tier 1: Exact in_game_id match (e.g. "vehicle.renault.t" == "vehicle.renault.t")
+        if (!in_game_canonical.empty() && !db_in_game_id.empty() && !is_any_generic_mod) {
             if (in_game_canonical == db_in_game_id || (!in_game_short.empty() && in_game_short == db_short_id)) {
                 score = 1000;
                 reason = "Auto-Matched via ID (" + f.fleet_number + ")";
             }
         }
 
-        // Tier 2: Brand + Model Name match (fallback if in_game_id format varies)
-        if (score == 0 && !f.model_name.empty()) {
+        // Tier 2: Strict exact Brand + Model Name match ONLY when either side lacks an in_game_id.
+        // Never run fuzzy/substring matching when both sides have explicit, differing in_game_id values
+        // (prevents 1-letter models like "T"/"S"/"R" matching "Renault Premium" or other models).
+        const bool both_have_explicit_ids = !in_game_canonical.empty() && !db_in_game_id.empty();
+        if (score == 0 && !both_have_explicit_ids && !is_any_generic_mod && !f.model_name.empty()) {
+            const std::string fleet_model_norm = NormalizeStrictName(f.model_name);
+            const std::string fleet_brand_norm = NormalizeStrictName(f.brand_name);
+            const std::string fleet_full_norm =
+                NormalizeStrictName(f.brand_name + " " + f.model_name);
+
             const bool model_match =
-                ContainsSubstringCaseInsensitive(snap.truck_name, f.model_name) ||
-                ContainsSubstringCaseInsensitive(in_game_full_title, f.model_name) ||
-                (!snap.truck_model_id.empty() && ContainsSubstringCaseInsensitive(f.model_name, snap.truck_model_id));
+                (!in_game_model_norm.empty() && in_game_model_norm == fleet_model_norm) ||
+                (!in_game_full_title.empty() && !fleet_full_norm.empty() && in_game_full_title == fleet_full_norm);
 
             const bool brand_match =
-                f.brand_name.empty() ||
-                ContainsSubstringCaseInsensitive(snap.truck_brand, f.brand_name) ||
-                ContainsSubstringCaseInsensitive(snap.truck_brand_id, f.brand_name) ||
-                ContainsSubstringCaseInsensitive(f.fleet_name, snap.truck_brand_id);
+                fleet_brand_norm.empty() ||
+                (!in_game_brand_norm.empty() && in_game_brand_norm == fleet_brand_norm) ||
+                (!in_game_brand_id_norm.empty() && in_game_brand_id_norm == fleet_brand_norm);
 
             if (model_match && brand_match) {
                 score = 500;
@@ -157,10 +236,12 @@ void TelemetryState::MatchActiveFleet() {
             }
         }
 
-        // Tier 3: Fleet Name match against in-game truck name
-        if (score == 0 && !snap.truck_name.empty() && ContainsSubstringCaseInsensitive(f.fleet_name, snap.truck_name)) {
-            score = 300;
-            reason = "Auto-Matched via Fleet Name (" + f.fleet_number + ")";
+        // Tier 3: Generic Mod Unit Fallback (vehicle.generic.mod.ets2 / vehicle.generic.mod.ats)
+        // ONLY when the driven vehicle is confirmed NOT to be an official Fleet Store model.
+        if (score == 0 && is_game_generic_mod && !in_game_canonical.empty() &&
+            has_store_catalog && !is_known_store_vehicle) {
+            score = 400;
+            reason = "Auto-Matched via Mod Unit (" + f.fleet_number + ")";
         }
 
         if (score > 0) {

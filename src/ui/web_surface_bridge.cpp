@@ -938,7 +938,7 @@ void WebSurfaceBridge::DispatchTelemetry() {
         j["has_driver_token"] = !cfg.driver_token.empty();
         j["api_base_url"] = "Nismara Official Cloud (Secured)";
 #ifndef NISMARA_VERSION
-#define NISMARA_VERSION "1.0.8-beta"
+#define NISMARA_VERSION "1.0.9-beta"
 #endif
         j["plugin_version"] = NISMARA_VERSION;
         j["os_version"] = std::string("Nismara OS v") + NISMARA_VERSION;
@@ -970,8 +970,6 @@ void WebSurfaceBridge::DispatchTelemetry() {
         if (account.active_fleet_index >= 0 &&
             account.active_fleet_index < static_cast<int>(account.fleets.size())) {
             fleet_num = account.fleets[account.active_fleet_index].fleet_number;
-        } else if (!account.manual_override_fleet_number.empty()) {
-            fleet_num = account.manual_override_fleet_number;
         }
         j["fleet_number"] = fleet_num;
         j["has_matched_fleet"] = !fleet_num.empty();

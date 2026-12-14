@@ -3624,7 +3624,7 @@ void TabletGui::RenderAppSettings(
         ImGui::Separator();
         ImGui::Spacing();
 #ifndef NISMARA_VERSION
-        ImGui::TextDisabled("Versi Plugin: v1.0.8-beta (x64 Release)");
+        ImGui::TextDisabled("Versi Plugin: v1.0.9-beta (x64 Release)");
 #else
         ImGui::TextDisabled("Versi Plugin: v" NISMARA_VERSION " (x64 Release)");
 #endif

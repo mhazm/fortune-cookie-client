@@ -9,7 +9,7 @@
 #include "ui/texture_manager.hpp"
 
 #ifndef NISMARA_VERSION
-#define NISMARA_VERSION "1.0.8-beta"
+#define NISMARA_VERSION "1.0.9-beta"
 #endif
 
 #include <windows.h>
@@ -2372,6 +2372,18 @@ void ApiClient::ExecuteSyncWorker(
                 }
 
                 acc.fleets.push_back(std::move(fv));
+            }
+        }
+
+        acc.known_store_in_game_ids.clear();
+        if (drv.contains("storeVehicleIds") && drv["storeVehicleIds"].is_array()) {
+            for (const auto& sid : drv["storeVehicleIds"]) {
+                if (sid.is_string()) {
+                    std::string val = sid.get<std::string>();
+                    if (!val.empty()) {
+                        acc.known_store_in_game_ids.push_back(std::move(val));
+                    }
+                }
             }
         }
 

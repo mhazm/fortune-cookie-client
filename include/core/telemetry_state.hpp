@@ -178,6 +178,7 @@ struct DriverAccountProfile {
     // Garage & Fleets (Synced from MongoDB `garages` & `fleets`)
     DriverGarageSummary garage{};
     std::vector<DriverFleetVehicle> fleets{};
+    std::vector<std::string> known_store_in_game_ids{};
     int active_fleet_index{-1};
     std::string active_fleet_match_reason{"No vehicle matched"};
     std::string manual_override_fleet_number{};
