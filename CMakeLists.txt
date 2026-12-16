@@ -152,6 +152,7 @@ target_link_libraries(NismaraTracker PRIVATE
     advapi32.lib
     crypt32.lib
     bcrypt.lib
+    version.lib
     delayimp.lib
     Ultralight.lib
     UltralightCore.lib

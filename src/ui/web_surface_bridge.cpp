@@ -29,6 +29,7 @@
 #include "ui/texture_manager.hpp"
 
 #include "json.hpp"
+#include <winver.h>
 #include <algorithm>
 #include <cctype>
 #include <chrono>
@@ -43,6 +44,96 @@ using namespace ultralight;
 namespace nismara::ui {
 
 namespace {
+
+bool QueryDllFileVersion(const wchar_t* path, WORD& major, WORD& minor, WORD& build, WORD& rev) {
+    major = minor = build = rev = 0;
+    if (!path || !*path) return false;
+    DWORD handle = 0;
+    const DWORD size = GetFileVersionInfoSizeW(path, &handle);
+    if (size == 0) return false;
+    std::vector<BYTE> buf(size);
+    if (!GetFileVersionInfoW(path, 0, size, buf.data())) return false;
+    VS_FIXEDFILEINFO* ffi = nullptr;
+    UINT len = 0;
+    if (!VerQueryValueW(buf.data(), L"\\", reinterpret_cast<LPVOID*>(&ffi), &len) || !ffi || len < sizeof(VS_FIXEDFILEINFO)) {
+        return false;
+    }
+    major = HIWORD(ffi->dwFileVersionMS);
+    minor = LOWORD(ffi->dwFileVersionMS);
+    build = HIWORD(ffi->dwFileVersionLS);
+    rev   = LOWORD(ffi->dwFileVersionLS);
+    return true;
+}
+
+// Verify Visual C++ 2015-2022 Redistributable (x64) >= 14.40 before loading Ultralight.
+// Ultralight 2.0 is built with VS 2022 17.10+ (/MD, constexpr std::mutex); older MSVCP140.dll (< 14.40)
+// causes an immediate 0xC0000005 crash inside MSVCP140.dll!_Mtx_lock when Companion Phone (F11) opens.
+bool CheckVcRedistRuntimeCompatible(std::string& out_detail) {
+    wchar_t msvcp_path[MAX_PATH] = {0};
+    HMODULE loaded_msvcp = GetModuleHandleW(L"MSVCP140.dll");
+    if (loaded_msvcp != nullptr) {
+        GetModuleFileNameW(loaded_msvcp, msvcp_path, MAX_PATH);
+    }
+
+    wchar_t sys_dir[MAX_PATH] = {0};
+    const UINT sys_len = GetSystemDirectoryW(sys_dir, MAX_PATH);
+    std::filesystem::path sys_path = (sys_len > 0 && sys_len < MAX_PATH)
+        ? std::filesystem::path(sys_dir)
+        : std::filesystem::path(L"C:\\Windows\\System32");
+
+    std::filesystem::path target_msvcp = (msvcp_path[0] != L'\0')
+        ? std::filesystem::path(msvcp_path)
+        : (sys_path / L"MSVCP140.dll");
+
+    std::error_code ec;
+    if (!std::filesystem::exists(target_msvcp, ec)) {
+        out_detail = "MSVCP140.dll not found";
+        return false;
+    }
+
+    WORD maj = 0, min = 0, bld = 0, rev = 0;
+    if (!QueryDllFileVersion(target_msvcp.c_str(), maj, min, bld, rev)) {
+        out_detail = "unable to read MSVCP140.dll version";
+        return false;
+    }
+
+    const std::string ver_str =
+        std::to_string(maj) + "." + std::to_string(min) + "." + std::to_string(bld) + "." + std::to_string(rev);
+
+    if (maj < 14 || (maj == 14 && min < 40)) {
+        out_detail = "MSVCP140.dll v" + ver_str + " < 14.40 (outdated VC++ 2015-2022 Redistributable)";
+        return false;
+    }
+
+    // Also confirm companion VC++ runtime satellites required by UltralightCore.dll & WebCore.dll exist
+    const wchar_t* required_dlls[] = {
+        L"MSVCP140_ATOMIC_WAIT.dll",
+        L"MSVCP140_2.dll",
+        L"VCRUNTIME140.dll",
+        L"VCRUNTIME140_1.dll",
+    };
+    const auto base_dir = target_msvcp.parent_path();
+    for (const wchar_t* dll : required_dlls) {
+        if (!std::filesystem::exists(base_dir / dll, ec) && !std::filesystem::exists(sys_path / dll, ec)) {
+            out_detail = "missing required VC++ runtime DLL alongside MSVCP140.dll v" + ver_str;
+            return false;
+        }
+    }
+
+    out_detail = "MSVCP140.dll v" + ver_str;
+    return true;
+}
+
+bool SafeRunUltralightInitStep(bool (*fn)(void*), void* ctx, DWORD* out_seh_code) {
+    __try {
+        return fn(ctx);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (out_seh_code) {
+            *out_seh_code = GetExceptionCode();
+        }
+        return false;
+    }
+}
 
 bool IsAllowedWallpaperFilename(const std::string& name) {
     if (name.empty() || name.size() > 160) return false;
@@ -320,7 +411,19 @@ bool WebSurfaceBridge::Initialize() {
             return false;
         }
 
-        // 1. Verify all required Ultralight runtime binaries and ICU data exist
+        // 1. Verify Visual C++ 2015-2022 Redistributable (x64 >= 14.40) BEFORE loading Ultralight.
+        //    Prevents guaranteed 0xC0000005 crash inside MSVCP140.dll!_Mtx_lock on outdated Windows systems.
+        std::string vc_detail;
+        if (!CheckVcRedistRuntimeCompatible(vc_detail)) {
+            OutputDebugStringA("[WebSurfaceBridge] Outdated/missing VC++ 2015-2022 Redistributable; falling back to ImGui\n");
+            core::Logger::Instance().Warn(
+                "UI",
+                "Skipping WebKit runtime (" + vc_detail +
+                    "); falling back to Dear ImGui to prevent crash. Install VC++ 2015-2022 Redistributable (x64) >= 14.40 via Nismara Companion.");
+            return false;
+        }
+
+        // 2. Verify all required Ultralight runtime binaries and ICU data exist
         const auto core_dll = runtime_dir / L"UltralightCore.dll";
         const auto web_dll = runtime_dir / L"WebCore.dll";
         const auto app_dll = runtime_dir / L"AppCore.dll";
@@ -408,25 +511,42 @@ bool WebSurfaceBridge::Initialize() {
             GetPlatformFileSystem(String(impl_->web_dir_path.c_str())));
         Platform::instance().set_file_system(impl_->custom_fs.get());
 
-        // 4. Create Renderer
-        impl_->renderer = Renderer::Create();
-        if (!impl_->renderer) {
-            OutputDebugStringA("[WebSurfaceBridge] Failed to create Ultralight Renderer\n");
-            core::Logger::Instance().Error("UI", "Ultralight Renderer::Create() returned null; falling back to Dear ImGui");
-            return false;
-        }
+        // 4. Create Renderer & Offscreen View inside a pure SEH guard so any unexpected CRT/WebKit fault
+        //    falls back cleanly to Dear ImGui instead of crashing the game.
+        struct CreateRendererCtx {
+            Impl* impl;
+            uint32_t width;
+            uint32_t height;
+        } create_ctx{impl_.get(), kScreenWidth, kScreenHeight};
 
-        // 5. Create Offscreen View (350 x 758 px, transparent background for OLED curve)
-        ViewConfig view_config;
-        view_config.initial_device_scale = 1.0;
-        view_config.is_accelerated = false; // CPU BitmapSurface for direct D3D11 upload
-        view_config.is_transparent = true;
-        view_config.enable_javascript = true;
+        auto create_step = [](void* raw) -> bool {
+            auto* c = static_cast<CreateRendererCtx*>(raw);
+            c->impl->renderer = Renderer::Create();
+            if (!c->impl->renderer) {
+                return false;
+            }
+            ViewConfig view_config;
+            view_config.initial_device_scale = 1.0;
+            view_config.is_accelerated = false; // CPU BitmapSurface for direct D3D11 upload
+            view_config.is_transparent = true;
+            view_config.enable_javascript = true;
+            c->impl->view = c->impl->renderer->CreateView(c->width, c->height, view_config, nullptr);
+            return static_cast<bool>(c->impl->view);
+        };
 
-        impl_->view = impl_->renderer->CreateView(kScreenWidth, kScreenHeight, view_config, nullptr);
-        if (!impl_->view) {
-            OutputDebugStringA("[WebSurfaceBridge] Failed to create Ultralight View\n");
-            core::Logger::Instance().Error("UI", "Ultralight CreateView() returned null; falling back to Dear ImGui");
+        DWORD seh_code = 0;
+        if (!SafeRunUltralightInitStep(create_step, &create_ctx, &seh_code)) {
+            if (seh_code != 0) {
+                char hex_buf[32] = {0};
+                snprintf(hex_buf, sizeof(hex_buf), "0x%08lX", static_cast<unsigned long>(seh_code));
+                core::Logger::Instance().Error(
+                    "UI",
+                    std::string("SEH fault ") + hex_buf + " while initializing Ultralight (" + vc_detail + "); falling back to Dear ImGui");
+            } else {
+                core::Logger::Instance().Error("UI", "Ultralight Renderer::Create() or CreateView() returned null; falling back to Dear ImGui");
+            }
+            impl_->view = nullptr;
+            impl_->renderer = nullptr;
             return false;
         }
 

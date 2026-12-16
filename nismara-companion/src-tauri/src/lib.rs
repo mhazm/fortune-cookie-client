@@ -12,6 +12,7 @@ mod route_upload;
 mod security;
 mod sii_dispatcher;
 mod storing;
+mod system_prereqs;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -403,6 +404,16 @@ fn log_startup_diagnostics() {
     companion_log("INFO ", &format!(" - Install dir: {:?}", get_companion_root_dir()));
     companion_log("INFO ", &format!(" - Data dir   : {:?}", get_companion_data_dir()));
     companion_log("INFO ", &format!(" - Logs dir   : {:?}", get_companion_logs_dir()));
+
+    let prereq = system_prereqs::check_system_prereqs_blocking();
+    companion_log(
+        if prereq.vc_redist_ok { "INFO " } else { "WARN " },
+        &format!(
+            " - VC++ Runtime (x64): {} (version={:?})",
+            if prereq.vc_redist_ok { "OK" } else { "OUTDATED/MISSING (< 14.40)" },
+            prereq.vc_redist_version
+        ),
+    );
 
     let steam_opt = get_steam_path();
     let libraries = steam_opt
@@ -2051,6 +2062,20 @@ async fn apply_plugin_update(
 }
 
 #[tauri::command]
+async fn check_system_prereqs() -> Result<system_prereqs::SystemPrereqStatus, String> {
+    tauri::async_runtime::spawn_blocking(system_prereqs::check_system_prereqs_blocking)
+        .await
+        .map_err(|_| "Gagal memeriksa komponen sistem.".to_string())
+}
+
+#[tauri::command]
+async fn install_vc_redist() -> Result<system_prereqs::InstallPrereqResult, String> {
+    tauri::async_runtime::spawn_blocking(system_prereqs::install_vc_redist_blocking)
+        .await
+        .map_err(|_| "Gagal memasang komponen sistem.".to_string())?
+}
+
+#[tauri::command]
 fn select_executable_file(title: String) -> Option<String> {
     rfd::FileDialog::new()
         .set_title(&title)
@@ -2715,6 +2740,8 @@ pub fn run() {
             auto_sync_plugins,
             check_plugin_update,
             apply_plugin_update,
+            check_system_prereqs,
+            install_vc_redist,
             launch_game,
             launch_client,
             get_plugin_config,

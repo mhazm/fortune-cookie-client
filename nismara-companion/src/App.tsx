@@ -90,6 +90,19 @@ interface PluginApplyResult {
   sync_reports: string[];
 }
 
+interface SystemPrereqStatus {
+  vc_redist_ok: boolean;
+  vc_redist_version?: string | null;
+  needs_install: boolean;
+  platform: string;
+}
+
+interface InstallPrereqResult {
+  installed: boolean;
+  reboot_recommended: boolean;
+  status: SystemPrereqStatus;
+}
+
 interface PluginConfigPayload {
   has_token: boolean;
   token_preview: string;
@@ -372,6 +385,8 @@ export default function App() {
   const [availablePluginUpdate, setAvailablePluginUpdate] = useState<PluginUpdateInfo | null>(null);
   const [showPluginUpdateModal, setShowPluginUpdateModal] = useState(false);
   const [pluginUpdating, setPluginUpdating] = useState(false);
+  const [systemPrereqs, setSystemPrereqs] = useState<SystemPrereqStatus | null>(null);
+  const [installingPrereqs, setInstallingPrereqs] = useState(false);
   const [serverVersionAlert, setServerVersionAlert] = useState<{
     minVersion: string;
     latestVersion: string;
@@ -502,6 +517,39 @@ export default function App() {
       }
     } catch (err) {
       console.warn("Could not fetch driver profile:", err);
+    }
+  };
+
+  // Check Windows System Prerequisites (Microsoft Visual C++ 2015-2022 Redistributable x64)
+  const checkSystemPrereqs = async () => {
+    try {
+      const res = await invoke<SystemPrereqStatus>("check_system_prereqs");
+      setSystemPrereqs(res);
+    } catch (err) {
+      console.warn("[Prereqs] check error:", err);
+    }
+  };
+
+  // 1-Click Install Microsoft Visual C++ 2015-2022 Redistributable (x64)
+  const handleInstallVcRedist = async () => {
+    if (installingPrereqs) return;
+    setInstallingPrereqs(true);
+    try {
+      const res = await invoke<InstallPrereqResult>("install_vc_redist");
+      setSystemPrereqs(res.status);
+      if (res.reboot_recommended) {
+        notify("Komponen sistem berhasil dipasang. Restart komputer Anda agar perubahan aktif penuh.");
+      } else if (res.status.vc_redist_ok) {
+        notify("Komponen sistem berhasil dipasang. Companion Phone siap digunakan.");
+      } else {
+        notify("Pemasangan selesai. Coba restart komputer Anda jika peringatan masih muncul.");
+      }
+    } catch (err: any) {
+      console.warn("[Prereqs] install error:", err);
+      const msg = typeof err === "string" ? err : err?.message;
+      notify(msg || "Gagal memasang komponen sistem. Silakan coba lagi.", true);
+    } finally {
+      setInstallingPrereqs(false);
     }
   };
 
@@ -1154,6 +1202,7 @@ export default function App() {
       .catch(() => {});
 
     checkForUpdates(false);
+    checkSystemPrereqs();
     handleAutoSyncPlugins(true);
     fetchSanityArticles();
     fetchTrackerEvents();
@@ -1670,6 +1719,33 @@ export default function App() {
               <span>Unduh v{serverVersionAlert.latestVersion}</span>
               <ExternalLink className="w-3 h-3" />
             </a>
+          </div>
+        )}
+
+        {/* SYSTEM PREREQUISITES BANNER (VC++ 2015-2022 x64) */}
+        {systemPrereqs?.needs_install && (
+          <div className="bg-gradient-to-r from-amber-950/95 via-slate-900 to-amber-950/95 border-b border-amber-500/45 px-6 py-2.5 flex items-center justify-between gap-4 text-xs text-amber-100 backdrop-blur-md z-40 shadow-lg shadow-amber-950/40">
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="w-7 h-7 rounded-lg bg-amber-500/20 border border-amber-400/40 flex items-center justify-center shrink-0 text-amber-300">
+                <ShieldAlert className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <div className="font-bold text-amber-200">
+                  Komponen Sistem Windows Perlu Diperbarui
+                </div>
+                <div className="text-[11px] text-amber-100/80">
+                  Pasang Microsoft Visual C++ 2015-2022 agar Companion Phone (F11) dapat dibuka lancar di dalam game.
+                </div>
+              </div>
+            </div>
+            <button
+              onClick={handleInstallVcRedist}
+              disabled={installingPrereqs}
+              className="px-3.5 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 font-bold text-[11px] flex items-center gap-1.5 transition-all shadow-md shrink-0 cursor-pointer disabled:opacity-60"
+            >
+              <Download className={`w-3.5 h-3.5 ${installingPrereqs ? "animate-bounce" : ""}`} />
+              <span>{installingPrereqs ? "Memasang..." : "Pasang Sekarang"}</span>
+            </button>
           </div>
         )}
 
@@ -3103,6 +3179,19 @@ export default function App() {
                   <span className="px-2 py-0.5 rounded-md bg-slate-800/80 border border-slate-700/80 text-emerald-300">
                     Pelacak: v{systemStatus?.plugin_version || APP_VERSION}
                   </span>
+                  {systemPrereqs?.platform === "windows" && (
+                    <span
+                      className={`px-2 py-0.5 rounded-md border ${
+                        systemPrereqs.vc_redist_ok
+                          ? "bg-emerald-500/10 border-emerald-500/30 text-emerald-300"
+                          : "bg-amber-500/15 border-amber-500/40 text-amber-300"
+                      }`}
+                    >
+                      {systemPrereqs.vc_redist_ok
+                        ? "Visual C++: Siap"
+                        : "Visual C++: Perlu Diperbarui"}
+                    </span>
+                  )}
                 </div>
               </div>
 
