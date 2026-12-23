@@ -200,6 +200,39 @@ void ResetPendingCollision() {
     g_pending_collision = PendingCollisionBucket{};
 }
 
+void RecomputeTrailerWearSummary(nismara::core::TelemetrySnapshot& s) {
+    float max_chassis = 0.0f;
+    float max_body = 0.0f;
+    float max_wheels = 0.0f;
+    for (size_t i = 0; i < nismara::core::kMaxTelemetryTrailers; ++i) {
+        if (!s.trailer_unit_connected[i]) {
+            continue;
+        }
+        max_chassis = std::max(max_chassis, s.trailer_unit_wear_chassis[i]);
+        max_body = std::max(max_body, s.trailer_unit_wear_body[i]);
+        max_wheels = std::max(max_wheels, s.trailer_unit_wear_wheels[i]);
+    }
+    s.wear_trailer_chassis = max_chassis;
+    s.wear_trailer_body = max_body;
+    s.wear_trailer_wheels = max_wheels;
+    s.wear_trailer = std::max({max_chassis, max_body, max_wheels});
+}
+
+void ResetTrailerWearBaselines(nismara::core::TelemetrySnapshot& s) {
+    s.job_prev_trailer_chassis.fill(-1.0f);
+    s.job_prev_trailer_body.fill(-1.0f);
+    s.job_prev_trailer_wheels.fill(-1.0f);
+}
+
+void ResetTrailerWearAccumulators(
+    nismara::core::TelemetrySnapshot& s,
+    float initial_damage = 0.0f) {
+    s.job_accum_trailer_chassis.fill(initial_damage);
+    s.job_accum_trailer_body.fill(initial_damage);
+    s.job_accum_trailer_wheels.fill(0.0f);
+    s.job_accum_trailer_damage = initial_damage;
+}
+
 void RecordCollisionWearDelta(
     int component_group, // 0 = truck/chassis, 1 = trailer, 2 = cargo
     float delta_pct,
@@ -220,6 +253,56 @@ void RecordCollisionWearDelta(
     } else if (component_group == 2) {
         g_pending_collision.cargo_delta_pct = std::max(g_pending_collision.cargo_delta_pct, delta_pct);
     }
+}
+
+void UpdateCumulativeWear(
+    nismara::core::TelemetrySnapshot& s,
+    float current_w,
+    float& prev_w,
+    float& accum_w,
+    int comp_group) {
+    // Only accumulate discrete incident/collision damage occurring DURING active driving:
+    // - While paused or not yet spawned in the driving world (`is_paused || !is_driving_in_world`),
+    //   SCS SDK may emit 0.0f placeholder ticks before restoring the truck/trailer's real pre-existing wear.
+    //   Never seed a 0.0f baseline or log collision damage while paused/loading!
+    // - During the short stationary spawn-settle grace window right after job start or trailer couple,
+    //   silently seed `prev_w` with the true pre-existing wear without accumulating damage.
+    // - `prev_w < 0.0f` is an uninitialized baseline sentinel (first valid driving sample).
+    // - Natural road/mileage wear in ETS2/ATS (especially 1.49+ permanent wear) creeps up in tiny ticks (< 0.002 = 0.2%).
+    // - Cargo (comp_group == 2) has no natural road wear, so any positive delta counts once seeded.
+    // - Wheel/tire wear (`wear_wheels`, `wear_trailer_wheels`) is excluded from vehicle/trailer crash damage (Trucky parity).
+    constexpr float kMinImpactWearDelta = 0.002f; // 0.2% discrete jump in a single tick
+    const bool world_ready = !s.is_paused && s.is_driving_in_world;
+    const bool in_spawn_grace = world_ready && IsWearBaselineGraceActive(s);
+
+    if (!world_ready) {
+        // While paused/loading (e.g. External Contract sync, WoT menu, TruckersMP connect),
+        // never allow a transient 0.0f loading tick to overwrite an uninitialized (-1) sentinel
+        // or lower prev_w prematurely; only track non-zero values silently if already seeded.
+        if (prev_w >= 0.0f && current_w > 0.0f) {
+            prev_w = current_w;
+        }
+        return;
+    }
+    if (prev_w < 0.0f || in_spawn_grace) {
+        // First live frame in world (or stationary spawn-settle window right after job start / trailer couple):
+        // seed true pre-existing wear baseline cleanly with zero fake collision damage.
+        if (current_w > 0.0f || prev_w < 0.0f) {
+            prev_w = current_w;
+        }
+        return;
+    }
+    if (s.job_active && current_w > prev_w) {
+        const float delta = current_w - prev_w;
+        const bool counts_as_damage = (comp_group == 2) ? (delta > 0.0f) : (delta >= kMinImpactWearDelta);
+        if (counts_as_damage) {
+            accum_w = std::clamp(accum_w + delta, 0.0f, 1.0f);
+            if (delta * 100.0f >= 0.5f) {
+                RecordCollisionWearDelta(comp_group, delta * 100.0f, s.pos_x, s.pos_z);
+            }
+        }
+    }
+    prev_w = current_w;
 }
 
 bool FlushPendingCollisionIfReady(bool force) {
@@ -401,9 +484,7 @@ void ApplyLocalVaultResumeToSnapshot(
     s.job_prev_wear_cabin = -1.0f;
     s.job_prev_wear_chassis = -1.0f;
     s.job_prev_wear_wheels = -1.0f;
-    s.job_prev_wear_trailer_chassis = -1.0f;
-    s.job_prev_wear_trailer_body = -1.0f;
-    s.job_prev_wear_trailer_wheels = -1.0f;
+    ResetTrailerWearBaselines(s);
     s.job_prev_cargo_damage = -1.0f;
     ArmWearBaselineGraceWindow(3);
     s.job_accum_wear_engine = 0.0f;
@@ -411,9 +492,7 @@ void ApplyLocalVaultResumeToSnapshot(
     s.job_accum_wear_cabin = 0.0f;
     s.job_accum_wear_chassis = s.job_accum_vehicle_damage;
     s.job_accum_wear_wheels = 0.0f;
-    s.job_accum_wear_trailer_chassis = s.job_accum_trailer_damage;
-    s.job_accum_wear_trailer_body = 0.0f;
-    s.job_accum_wear_trailer_wheels = 0.0f;
+    ResetTrailerWearAccumulators(s, s.job_accum_trailer_damage);
     s.hardcore_eligible_at_start = r.hardcore_eligible_at_start;
     if (r.hardcore_disqualified) {
         s.hardcore_disqualified = true;
@@ -1592,86 +1671,26 @@ SCSAPI_VOID OnChannelWear(
     const float wear = std::clamp(value->value_float.value, 0.0f, 1.0f);
 
     nismara::core::TelemetryState::Instance().Write([name, wear](nismara::core::TelemetrySnapshot& s) {
-        // Only accumulate discrete incident/collision damage occurring DURING active driving:
-        // - While paused or not yet spawned in the driving world (`is_paused || !is_driving_in_world`),
-        //   SCS SDK may emit 0.0f placeholder ticks before restoring the truck/trailer's real pre-existing wear.
-        //   Never seed a 0.0f baseline or log collision damage while paused/loading!
-        // - During the short stationary spawn-settle grace window right after job start or trailer couple,
-        //   silently seed `prev_w` with the true pre-existing wear without accumulating damage.
-        // - `prev_w < 0.0f` is an uninitialized baseline sentinel (first valid driving sample).
-        // - Natural road/mileage wear in ETS2/ATS (especially 1.49+ permanent wear) creeps up in tiny ticks (< 0.002 = 0.2%).
-        // - Cargo (comp_group == 2) has no natural road wear, so any positive delta counts once seeded.
-        // - Wheel/tire wear (`wear_wheels`, `wear_trailer_wheels`) is excluded from vehicle/trailer crash damage (Trucky parity).
-        constexpr float kMinImpactWearDelta = 0.002f; // 0.2% discrete jump in a single tick
-        const bool world_ready = !s.is_paused && s.is_driving_in_world;
-        const bool in_spawn_grace = world_ready && IsWearBaselineGraceActive(s);
-
-        auto update_cumulative = [&s, world_ready, in_spawn_grace](float current_w, float& prev_w, float& accum_w, int comp_group) {
-            if (!world_ready) {
-                // While paused/loading (e.g. External Contract sync, WoT menu, TruckersMP connect),
-                // never allow a transient 0.0f loading tick to overwrite an uninitialized (-1) sentinel
-                // or lower prev_w prematurely; only track non-zero values silently if already seeded.
-                if (prev_w >= 0.0f && current_w > 0.0f) {
-                    prev_w = current_w;
-                }
-                return;
-            }
-            if (prev_w < 0.0f || in_spawn_grace) {
-                // First live frame in world (or stationary spawn-settle window right after job start / trailer couple):
-                // seed true pre-existing wear baseline cleanly with zero fake collision damage.
-                if (current_w > 0.0f || prev_w < 0.0f) {
-                    prev_w = current_w;
-                }
-                return;
-            }
-            if (s.job_active && current_w > prev_w) {
-                const float delta = current_w - prev_w;
-                const bool counts_as_damage = (comp_group == 2) ? (delta > 0.0f) : (delta >= kMinImpactWearDelta);
-                if (counts_as_damage) {
-                    accum_w = std::clamp(accum_w + delta, 0.0f, 1.0f);
-                    if (delta * 100.0f >= 0.5f) {
-                        RecordCollisionWearDelta(comp_group, delta * 100.0f, s.pos_x, s.pos_z);
-                    }
-                }
-            }
-            prev_w = current_w;
-        };
-
         if (std::strcmp(name, SCS_TELEMETRY_TRUCK_CHANNEL_wear_cabin) == 0) {
             s.wear_cabin = wear;
-            update_cumulative(wear, s.job_prev_wear_cabin, s.job_accum_wear_cabin, 0);
+            UpdateCumulativeWear(s, wear, s.job_prev_wear_cabin, s.job_accum_wear_cabin, 0);
         } else if (std::strcmp(name, SCS_TELEMETRY_TRUCK_CHANNEL_wear_chassis) == 0) {
             s.wear_chassis = wear;
-            update_cumulative(wear, s.job_prev_wear_chassis, s.job_accum_wear_chassis, 0);
+            UpdateCumulativeWear(s, wear, s.job_prev_wear_chassis, s.job_accum_wear_chassis, 0);
         } else if (std::strcmp(name, SCS_TELEMETRY_TRUCK_CHANNEL_wear_wheels) == 0) {
             s.wear_wheels = wear;
             s.job_prev_wear_wheels = wear; // Tire wear is natural consumption, excluded from crash damage
         } else if (std::strcmp(name, SCS_TELEMETRY_TRUCK_CHANNEL_wear_engine) == 0) {
             s.wear_engine = wear;
-            update_cumulative(wear, s.job_prev_wear_engine, s.job_accum_wear_engine, 0);
+            UpdateCumulativeWear(s, wear, s.job_prev_wear_engine, s.job_accum_wear_engine, 0);
         } else if (std::strcmp(name, SCS_TELEMETRY_TRUCK_CHANNEL_wear_transmission) == 0) {
             s.wear_transmission = wear;
-            update_cumulative(wear, s.job_prev_wear_transmission, s.job_accum_wear_transmission, 0);
-        } else if (std::strcmp(name, SCS_TELEMETRY_TRAILER_CHANNEL_wear_chassis) == 0 ||
-                   std::strcmp(name, "trailer.0.wear.chassis") == 0) {
-            s.wear_trailer_chassis = wear;
-            s.wear_trailer = std::max({s.wear_trailer_chassis, s.wear_trailer_body, s.wear_trailer_wheels});
-            update_cumulative(wear, s.job_prev_wear_trailer_chassis, s.job_accum_wear_trailer_chassis, 1);
-        } else if (std::strcmp(name, SCS_TELEMETRY_TRAILER_CHANNEL_wear_body) == 0 ||
-                   std::strcmp(name, "trailer.0.wear.body") == 0) {
-            s.wear_trailer_body = wear;
-            s.wear_trailer = std::max({s.wear_trailer_chassis, s.wear_trailer_body, s.wear_trailer_wheels});
-            update_cumulative(wear, s.job_prev_wear_trailer_body, s.job_accum_wear_trailer_body, 1);
-        } else if (std::strcmp(name, SCS_TELEMETRY_TRAILER_CHANNEL_wear_wheels) == 0 ||
-                   std::strcmp(name, "trailer.0.wear.wheels") == 0) {
-            s.wear_trailer_wheels = wear;
-            s.wear_trailer = std::max({s.wear_trailer_chassis, s.wear_trailer_body, s.wear_trailer_wheels});
-            s.job_prev_wear_trailer_wheels = wear; // Trailer tire wear excluded from crash damage
-        } else if (std::strcmp(name, SCS_TELEMETRY_TRAILER_CHANNEL_cargo_damage) == 0 ||
-                   std::strcmp(name, "trailer.0.cargo.damage") == 0 ||
-                   std::strcmp(name, SCS_TELEMETRY_JOB_CHANNEL_cargo_damage) == 0) {
+            UpdateCumulativeWear(s, wear, s.job_prev_wear_transmission, s.job_accum_wear_transmission, 0);
+        } else if (std::strcmp(name, SCS_TELEMETRY_JOB_CHANNEL_cargo_damage) == 0) {
+            // Track cargo damage strictly from the single authoritative job.cargo.damage channel
+            // to prevent multi-part trailer ping-pong (e.g. jeep dolly trailer.0 = 0% vs job = 1.8%).
             s.cargo_damage = wear;
-            update_cumulative(wear, s.job_prev_cargo_damage, s.job_accum_cargo_damage, 2);
+            UpdateCumulativeWear(s, wear, s.job_prev_cargo_damage, s.job_accum_cargo_damage, 2);
         }
 
         if (s.job_active) {
@@ -1682,10 +1701,50 @@ SCSAPI_VOID OnChannelWear(
                 s.job_accum_wear_cabin,
                 s.job_accum_wear_chassis
             });
+        }
+    });
+}
+
+SCSAPI_VOID OnChannelTrailerWear(
+    const scs_string_t /*name*/,
+    const scs_u32_t /*index*/,
+    const scs_value_t* const value,
+    const scs_context_t context) {
+    if (!value || value->type != SCS_VALUE_TYPE_float) {
+        return;
+    }
+    const uintptr_t packed = reinterpret_cast<uintptr_t>(context);
+    const size_t t_idx = static_cast<size_t>(packed >> 4);
+    const uint32_t part = static_cast<uint32_t>(packed & 0xFu);
+    if (t_idx >= nismara::core::kMaxTelemetryTrailers) {
+        return;
+    }
+
+    const float wear = std::clamp(value->value_float.value, 0.0f, 1.0f);
+    nismara::core::TelemetryState::Instance().Write([t_idx, part, wear](nismara::core::TelemetrySnapshot& s) {
+        if (!s.trailer_unit_connected[t_idx]) {
+            return; // Ignore unconnected trailer slots
+        }
+        if (part == 0u) {
+            s.trailer_unit_wear_chassis[t_idx] = wear;
+            UpdateCumulativeWear(
+                s, wear, s.job_prev_trailer_chassis[t_idx], s.job_accum_trailer_chassis[t_idx], 1);
+        } else if (part == 1u) {
+            s.trailer_unit_wear_body[t_idx] = wear;
+            UpdateCumulativeWear(
+                s, wear, s.job_prev_trailer_body[t_idx], s.job_accum_trailer_body[t_idx], 1);
+        } else if (part == 2u) {
+            s.trailer_unit_wear_wheels[t_idx] = wear;
+            s.job_prev_trailer_wheels[t_idx] = wear; // Trailer tire wear excluded from crash damage
+        }
+
+        RecomputeTrailerWearSummary(s);
+
+        if (s.job_active) {
             s.job_accum_trailer_damage = std::max({
                 s.job_accum_trailer_damage,
-                s.job_accum_wear_trailer_chassis,
-                s.job_accum_wear_trailer_body
+                s.job_accum_trailer_chassis[t_idx],
+                s.job_accum_trailer_body[t_idx]
             });
         }
     });
@@ -1695,39 +1754,51 @@ SCSAPI_VOID OnChannelTrailerConnected(
     const scs_string_t /*name*/,
     const scs_u32_t /*index*/,
     const scs_value_t* const value,
-    const scs_context_t /*context*/) {
+    const scs_context_t context) {
     if (!value || value->type != SCS_VALUE_TYPE_bool) {
         return;
     }
+    const size_t t_idx = static_cast<size_t>(reinterpret_cast<uintptr_t>(context));
+    if (t_idx >= nismara::core::kMaxTelemetryTrailers) {
+        return;
+    }
+
     const bool connected = (value->value_bool.value != 0);
-    bool newly_connected_outer = false;
-    nismara::core::TelemetryState::Instance().Write([connected, &newly_connected_outer](nismara::core::TelemetrySnapshot& s) {
-        const bool newly_connected = connected && !s.trailer_connected;
-        newly_connected_outer = newly_connected;
-        s.trailer_connected = connected;
+    bool any_connected = false;
+    nismara::core::TelemetryState::Instance().Write([t_idx, connected, &any_connected](nismara::core::TelemetrySnapshot& s) {
+        const bool newly_connected = connected && !s.trailer_unit_connected[t_idx];
+        s.trailer_unit_connected[t_idx] = connected;
         if (!connected) {
-            s.wear_trailer = 0.0f;
-            s.wear_trailer_chassis = 0.0f;
-            s.wear_trailer_body = 0.0f;
-            s.wear_trailer_wheels = 0.0f;
+            s.trailer_unit_wear_chassis[t_idx] = 0.0f;
+            s.trailer_unit_wear_body[t_idx] = 0.0f;
+            s.trailer_unit_wear_wheels[t_idx] = 0.0f;
             // Use sentinel (-1) so re-coupling a pre-worn owned trailer seeds baseline instead of logging fake damage
-            s.job_prev_wear_trailer_chassis = -1.0f;
-            s.job_prev_wear_trailer_body = -1.0f;
-            s.job_prev_wear_trailer_wheels = -1.0f;
+            s.job_prev_trailer_chassis[t_idx] = -1.0f;
+            s.job_prev_trailer_body[t_idx] = -1.0f;
+            s.job_prev_trailer_wheels[t_idx] = -1.0f;
         } else if (newly_connected) {
-            // Re-arm sentinel on newly coupled trailer (owned trailer or External Contract trailer spawn)
-            s.job_prev_wear_trailer_chassis = -1.0f;
-            s.job_prev_wear_trailer_body = -1.0f;
-            s.job_prev_wear_trailer_wheels = -1.0f;
+            // Re-arm sentinel on newly coupled trailer unit (owned multi-trailer or External Contract spawn)
+            s.job_prev_trailer_chassis[t_idx] = -1.0f;
+            s.job_prev_trailer_body[t_idx] = -1.0f;
+            s.job_prev_trailer_wheels[t_idx] = -1.0f;
             ArmWearBaselineGraceWindow(3);
         }
+
+        for (bool unit_conn : s.trailer_unit_connected) {
+            if (unit_conn) {
+                any_connected = true;
+                break;
+            }
+        }
+        s.trailer_connected = any_connected;
+        RecomputeTrailerWearSummary(s);
     });
 
     // If a Freight Market / External Contracts job (or resumed mid-trip save) was waiting
     // for the trailer to couple and cargo is loaded, activate job tracking now!
-    // Check whenever `connected == true` (not only on false->true transitions) so saves loaded
+    // Check whenever `any_connected == true` (not only on false->true transitions) so saves loaded
     // with an already-coupled trailer immediately promote pending jobs on the first frame.
-    if (connected) {
+    if (any_connected) {
         PendingJobContract ready_job{};
         {
             std::lock_guard<std::mutex> lock(g_pending_job_mutex);
@@ -2259,9 +2330,7 @@ void ActivateJobContract(const PendingJobContract& job) {
             s.job_prev_wear_cabin = -1.0f;
             s.job_prev_wear_chassis = -1.0f;
             s.job_prev_wear_wheels = -1.0f;
-            s.job_prev_wear_trailer_chassis = -1.0f;
-            s.job_prev_wear_trailer_body = -1.0f;
-            s.job_prev_wear_trailer_wheels = -1.0f;
+            ResetTrailerWearBaselines(s);
             s.job_prev_cargo_damage = -1.0f;
             ArmWearBaselineGraceWindow(3);
 
@@ -2270,11 +2339,8 @@ void ActivateJobContract(const PendingJobContract& job) {
             s.job_accum_wear_cabin = 0.0f;
             s.job_accum_wear_chassis = 0.0f;
             s.job_accum_wear_wheels = 0.0f;
-            s.job_accum_wear_trailer_chassis = 0.0f;
-            s.job_accum_wear_trailer_body = 0.0f;
-            s.job_accum_wear_trailer_wheels = 0.0f;
+            ResetTrailerWearAccumulators(s, 0.0f);
             s.job_accum_vehicle_damage = 0.0f;
-            s.job_accum_trailer_damage = 0.0f;
             s.job_accum_cargo_damage = 0.0f;
 
             should_post_start = true;
@@ -2811,6 +2877,7 @@ SCSAPI_VOID OnTelemetryConfiguration(
                 s.job_prev_wear_cabin = -1.0f;
                 s.job_prev_wear_chassis = -1.0f;
                 s.job_prev_wear_wheels = -1.0f;
+                ResetTrailerWearBaselines(s);
                 ArmWearBaselineGraceWindow(3);
                 s.job_accum_wear_engine = 0.0f;
                 s.job_accum_wear_transmission = 0.0f;
@@ -2818,7 +2885,7 @@ SCSAPI_VOID OnTelemetryConfiguration(
                 s.job_accum_wear_chassis = 0.0f;
                 s.job_accum_wear_wheels = 0.0f;
                 s.job_accum_vehicle_damage = 0.0f;
-                s.job_accum_trailer_damage = 0.0f;
+                ResetTrailerWearAccumulators(s, 0.0f);
                 s.job_accum_cargo_damage = 0.0f;
 
                 should_post_start = true;
@@ -3564,16 +3631,51 @@ SCSAPI_RESULT scs_telemetry_init(const scs_u32_t version, const scs_telemetry_in
         version_params->register_for_channel(SCS_TELEMETRY_TRUCK_CHANNEL_wear_engine, SCS_U32_NIL, SCS_VALUE_TYPE_float, each_frame_flags, OnChannelWear, nullptr);
         version_params->register_for_channel(SCS_TELEMETRY_TRUCK_CHANNEL_wear_transmission, SCS_U32_NIL, SCS_VALUE_TYPE_float, each_frame_flags, OnChannelWear, nullptr);
 
-        version_params->register_for_channel("trailer.0.connected", SCS_U32_NIL, SCS_VALUE_TYPE_bool, each_frame_flags, OnChannelTrailerConnected, nullptr);
-        version_params->register_for_channel(SCS_TELEMETRY_TRAILER_CHANNEL_connected, SCS_U32_NIL, SCS_VALUE_TYPE_bool, each_frame_flags, OnChannelTrailerConnected, nullptr);
-        version_params->register_for_channel("trailer.0.wear.chassis", SCS_U32_NIL, SCS_VALUE_TYPE_float, each_frame_flags, OnChannelWear, nullptr);
-        version_params->register_for_channel(SCS_TELEMETRY_TRAILER_CHANNEL_wear_chassis, SCS_U32_NIL, SCS_VALUE_TYPE_float, each_frame_flags, OnChannelWear, nullptr);
-        version_params->register_for_channel("trailer.0.wear.body", SCS_U32_NIL, SCS_VALUE_TYPE_float, each_frame_flags, OnChannelWear, nullptr);
-        version_params->register_for_channel(SCS_TELEMETRY_TRAILER_CHANNEL_wear_body, SCS_U32_NIL, SCS_VALUE_TYPE_float, each_frame_flags, OnChannelWear, nullptr);
-        version_params->register_for_channel("trailer.0.wear.wheels", SCS_U32_NIL, SCS_VALUE_TYPE_float, each_frame_flags, OnChannelWear, nullptr);
-        version_params->register_for_channel(SCS_TELEMETRY_TRAILER_CHANNEL_wear_wheels, SCS_U32_NIL, SCS_VALUE_TYPE_float, each_frame_flags, OnChannelWear, nullptr);
-        version_params->register_for_channel("trailer.0.cargo.damage", SCS_U32_NIL, SCS_VALUE_TYPE_float, each_frame_flags, OnChannelWear, nullptr);
-        version_params->register_for_channel(SCS_TELEMETRY_TRAILER_CHANNEL_cargo_damage, SCS_U32_NIL, SCS_VALUE_TYPE_float, each_frame_flags, OnChannelWear, nullptr);
+        // Register per-index multi-trailer channels (trailer.0 .. trailer.9) with isolated baselines
+        // so articulated heavy-haul (jeep dolly + lowboy + booster), B-double, and HCT rigs never
+        // miss damage on rear units. Fall back to legacy non-indexed alias ONLY if trailer.0 fails.
+        for (size_t i = 0; i < nismara::core::kMaxTelemetryTrailers; ++i) {
+            const std::string prefix = "trailer." + std::to_string(i);
+            const std::string ch_connected = prefix + ".connected";
+            const std::string ch_chassis = prefix + ".wear.chassis";
+            const std::string ch_body = prefix + ".wear.body";
+            const std::string ch_wheels = prefix + ".wear.wheels";
+
+            const auto ctx_conn = reinterpret_cast<scs_context_t>(static_cast<uintptr_t>(i));
+            const auto ctx_chassis = reinterpret_cast<scs_context_t>((static_cast<uintptr_t>(i) << 4) | 0u);
+            const auto ctx_body = reinterpret_cast<scs_context_t>((static_cast<uintptr_t>(i) << 4) | 1u);
+            const auto ctx_wheels = reinterpret_cast<scs_context_t>((static_cast<uintptr_t>(i) << 4) | 2u);
+
+            const scs_result_t r_conn = version_params->register_for_channel(
+                ch_connected.c_str(), SCS_U32_NIL, SCS_VALUE_TYPE_bool, each_frame_flags, OnChannelTrailerConnected, ctx_conn);
+            const scs_result_t r_chassis = version_params->register_for_channel(
+                ch_chassis.c_str(), SCS_U32_NIL, SCS_VALUE_TYPE_float, each_frame_flags, OnChannelTrailerWear, ctx_chassis);
+            const scs_result_t r_body = version_params->register_for_channel(
+                ch_body.c_str(), SCS_U32_NIL, SCS_VALUE_TYPE_float, each_frame_flags, OnChannelTrailerWear, ctx_body);
+            const scs_result_t r_wheels = version_params->register_for_channel(
+                ch_wheels.c_str(), SCS_U32_NIL, SCS_VALUE_TYPE_float, each_frame_flags, OnChannelTrailerWear, ctx_wheels);
+
+            if (i == 0) {
+                if (r_conn != SCS_RESULT_ok) {
+                    version_params->register_for_channel(
+                        SCS_TELEMETRY_TRAILER_CHANNEL_connected, SCS_U32_NIL, SCS_VALUE_TYPE_bool, each_frame_flags, OnChannelTrailerConnected, ctx_conn);
+                }
+                if (r_chassis != SCS_RESULT_ok) {
+                    version_params->register_for_channel(
+                        SCS_TELEMETRY_TRAILER_CHANNEL_wear_chassis, SCS_U32_NIL, SCS_VALUE_TYPE_float, each_frame_flags, OnChannelTrailerWear, ctx_chassis);
+                }
+                if (r_body != SCS_RESULT_ok) {
+                    version_params->register_for_channel(
+                        SCS_TELEMETRY_TRAILER_CHANNEL_wear_body, SCS_U32_NIL, SCS_VALUE_TYPE_float, each_frame_flags, OnChannelTrailerWear, ctx_body);
+                }
+                if (r_wheels != SCS_RESULT_ok) {
+                    version_params->register_for_channel(
+                        SCS_TELEMETRY_TRAILER_CHANNEL_wear_wheels, SCS_U32_NIL, SCS_VALUE_TYPE_float, each_frame_flags, OnChannelTrailerWear, ctx_wheels);
+                }
+            }
+        }
+
+        // Single authoritative cargo damage channel (avoid trailer.0.cargo.damage ping-pong)
         version_params->register_for_channel(SCS_TELEMETRY_JOB_CHANNEL_cargo_damage, SCS_U32_NIL, SCS_VALUE_TYPE_float, each_frame_flags, OnChannelWear, nullptr);
 
         // Simulation time & navigation channels

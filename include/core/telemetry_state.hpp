@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <shared_mutex>
 #include <string>
@@ -7,6 +8,8 @@
 #include <vector>
 
 namespace nismara::core {
+
+inline constexpr size_t kMaxTelemetryTrailers = 10;
 
 enum class AccountSyncStatus {
     Disconnected,
@@ -396,6 +399,10 @@ struct TelemetrySnapshot {
     float wear_trailer_wheels{0.0f};
     float cargo_damage{0.0f};
     bool trailer_connected{false};
+    std::array<bool, kMaxTelemetryTrailers> trailer_unit_connected{};
+    std::array<float, kMaxTelemetryTrailers> trailer_unit_wear_chassis{};
+    std::array<float, kMaxTelemetryTrailers> trailer_unit_wear_body{};
+    std::array<float, kMaxTelemetryTrailers> trailer_unit_wear_wheels{};
 
     // Active Job Contract
     bool job_active{false};
@@ -508,9 +515,9 @@ struct TelemetrySnapshot {
     float job_prev_wear_cabin{0.0f};
     float job_prev_wear_chassis{0.0f};
     float job_prev_wear_wheels{0.0f};
-    float job_prev_wear_trailer_chassis{0.0f};
-    float job_prev_wear_trailer_body{0.0f};
-    float job_prev_wear_trailer_wheels{0.0f};
+    std::array<float, kMaxTelemetryTrailers> job_prev_trailer_chassis{-1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f};
+    std::array<float, kMaxTelemetryTrailers> job_prev_trailer_body{-1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f};
+    std::array<float, kMaxTelemetryTrailers> job_prev_trailer_wheels{-1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f};
     float job_prev_cargo_damage{0.0f};
 
     float job_accum_wear_engine{0.0f};
@@ -518,9 +525,9 @@ struct TelemetrySnapshot {
     float job_accum_wear_cabin{0.0f};
     float job_accum_wear_chassis{0.0f};
     float job_accum_wear_wheels{0.0f};
-    float job_accum_wear_trailer_chassis{0.0f};
-    float job_accum_wear_trailer_body{0.0f};
-    float job_accum_wear_trailer_wheels{0.0f};
+    std::array<float, kMaxTelemetryTrailers> job_accum_trailer_chassis{};
+    std::array<float, kMaxTelemetryTrailers> job_accum_trailer_body{};
+    std::array<float, kMaxTelemetryTrailers> job_accum_trailer_wheels{};
     float job_accum_vehicle_damage{0.0f};
     float job_accum_trailer_damage{0.0f};
     float job_accum_cargo_damage{0.0f};
