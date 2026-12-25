@@ -4,6 +4,10 @@
 #include "core/config_manager.hpp"
 #include "core/logger.hpp"
 
+#ifndef NISMARA_VERSION
+#define NISMARA_VERSION "1.0.12-beta"
+#endif
+
 #include <windows.h>
 
 #include <algorithm>
@@ -872,8 +876,8 @@ bool LocalJobVault::BeginJobFromCloudResume(
     const int64_t base_km_10 = static_cast<int64_t>(std::llround(std::max(0.0, cloud.driven_distance_km) * 10.0));
     const int64_t base_fuel_10 = static_cast<int64_t>(std::llround(std::max(0.0, cloud.fuel_used_liters) * 10.0));
     const int32_t base_max_spd = static_cast<int32_t>(std::lround(std::max(0.0f, cloud.max_speed_kmh)));
-    const int32_t base_dmg_veh = std::clamp<int32_t>(static_cast<int32_t>(std::lround(cloud.accum_vehicle_damage * 100.0f)), 0, 100);
-    const int32_t base_dmg_trl = std::clamp<int32_t>(static_cast<int32_t>(std::lround(cloud.accum_trailer_damage * 100.0f)), 0, 100);
+    const int32_t base_dmg_veh = std::clamp<int32_t>(static_cast<int32_t>(std::lround(cloud.accum_vehicle_damage * 100.0f)), 0, 1000);
+    const int32_t base_dmg_trl = std::clamp<int32_t>(static_cast<int32_t>(std::lround(cloud.accum_trailer_damage * 100.0f)), 0, 1000);
     const int32_t base_dmg_crg = std::clamp<int32_t>(static_cast<int32_t>(std::lround(cloud.accum_cargo_damage * 100.0f)), 0, 100);
     const int32_t base_fines = static_cast<int32_t>(cloud.fines.size());
     const int32_t base_hc_disq = (cloud.hardcore_disqualified || !cloud.hardcore_eligible_at_start || snap.hardcore_disqualified) ? 1 : 0;
@@ -1061,6 +1065,7 @@ bool LocalJobVault::WriteCloudSnapshotHandoff(
 
         json snapshot_meta = {
             {"clientJobUuid", active_.client_job_uuid},
+            {"pluginVersion", NISMARA_VERSION},
             {"gameId", active_.game_id},
             {"gameMode", game_mode.empty() ? active_.game_mode : game_mode},
             {"jobCategory", active_.job_category},
@@ -1069,8 +1074,8 @@ bool LocalJobVault::WriteCloudSnapshotHandoff(
             {"drivenDistanceKm", std::round(std::max(0.0f, snap.job_driven_distance_km) * 10.0) / 10.0},
             {"fuelUsedLiters", std::round(std::max(0.0f, snap.job_fuel_consumed_liters) * 10.0) / 10.0},
             {"maxSpeedKmh", std::round(std::max(0.0f, snap.job_max_speed_kmh))},
-            {"accumVehicleDamage", std::clamp(snap.job_accum_vehicle_damage, 0.0f, 1.0f)},
-            {"accumTrailerDamage", std::clamp(snap.job_accum_trailer_damage, 0.0f, 1.0f)},
+            {"accumVehicleDamage", std::clamp(snap.job_accum_vehicle_damage, 0.0f, 10.0f)},
+            {"accumTrailerDamage", std::clamp(snap.job_accum_trailer_damage, 0.0f, 10.0f)},
             {"accumCargoDamage", std::clamp(snap.job_accum_cargo_damage, 0.0f, 1.0f)},
             {"durationSeconds", duration_sec},
             {"lastPosX", snap.pos_x},
@@ -1192,10 +1197,10 @@ bool LocalJobVault::AppendCheckpoint(
         static_cast<int32_t>(std::lround(std::max(0.0f, snap.job_max_speed_kmh))));
     const int32_t dmg_veh = std::max<int32_t>(
         active_.last_dmg_veh,
-        std::clamp<int32_t>(static_cast<int32_t>(std::lround(snap.job_accum_vehicle_damage * 100.0f)), 0, 100));
+        std::clamp<int32_t>(static_cast<int32_t>(std::lround(snap.job_accum_vehicle_damage * 100.0f)), 0, 1000));
     const int32_t dmg_trl = std::max<int32_t>(
         active_.last_dmg_trl,
-        std::clamp<int32_t>(static_cast<int32_t>(std::lround(snap.job_accum_trailer_damage * 100.0f)), 0, 100));
+        std::clamp<int32_t>(static_cast<int32_t>(std::lround(snap.job_accum_trailer_damage * 100.0f)), 0, 1000));
     const int32_t dmg_crg = std::max<int32_t>(
         active_.last_dmg_crg,
         std::clamp<int32_t>(static_cast<int32_t>(std::lround(snap.job_accum_cargo_damage * 100.0f)), 0, 100));
@@ -1275,10 +1280,10 @@ bool LocalJobVault::FinalizeToOutbox(
         static_cast<int32_t>(std::lround(std::max(0.0f, snap.job_max_speed_kmh))));
     const int32_t final_dmg_veh = std::max<int32_t>(
         active_.last_dmg_veh,
-        std::clamp<int32_t>(static_cast<int32_t>(std::lround(snap.job_accum_vehicle_damage * 100.0f)), 0, 100));
+        std::clamp<int32_t>(static_cast<int32_t>(std::lround(snap.job_accum_vehicle_damage * 100.0f)), 0, 1000));
     const int32_t final_dmg_trl = std::max<int32_t>(
         active_.last_dmg_trl,
-        std::clamp<int32_t>(static_cast<int32_t>(std::lround(snap.job_accum_trailer_damage * 100.0f)), 0, 100));
+        std::clamp<int32_t>(static_cast<int32_t>(std::lround(snap.job_accum_trailer_damage * 100.0f)), 0, 1000));
     const int32_t final_dmg_crg = std::max<int32_t>(
         active_.last_dmg_crg,
         std::clamp<int32_t>(static_cast<int32_t>(std::lround(snap.job_accum_cargo_damage * 100.0f)), 0, 100));
@@ -1319,6 +1324,7 @@ bool LocalJobVault::FinalizeToOutbox(
 
         json payload = {
             {"clientJobUuid", active_.client_job_uuid},
+            {"pluginVersion", NISMARA_VERSION},
             {"jobId", active_.server_job_id},
             {"resumedFromCloud", active_.resumed_from_cloud},
             {"draftRouteUrl", active_.draft_route_url},

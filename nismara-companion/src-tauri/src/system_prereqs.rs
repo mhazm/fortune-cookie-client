@@ -227,13 +227,13 @@ mod win_impl {
 
         // Basic sanity check: PE header ("MZ") and > 1 MB
         let meta = fs::metadata(&temp_path)
-            .map_err(|_| "Berkas unduhan komponen sistem tidak ditemukan.".to_string())?;
+            .map_err(|_| "File download komponen sistem tidak ditemukan.".to_string())?;
         let head = fs::read(&temp_path)
             .ok()
             .and_then(|b| if b.len() >= 2 { Some([b[0], b[1]]) } else { None });
         if meta.len() < 1_000_000 || head != Some([b'M', b'Z']) {
             let _ = fs::remove_file(&temp_path);
-            return Err("Berkas unduhan komponen sistem tidak valid. Silakan coba lagi.".to_string());
+            return Err("File download komponen sistem tidak valid. Silakan coba lagi.".to_string());
         }
 
         // Launch official installer elevated (UAC prompt) in passive mode so user sees Microsoft's clean progress bar

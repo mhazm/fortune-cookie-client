@@ -306,7 +306,7 @@ export function CabinHudSettingsSection({ onNotify }: Props) {
           })
           .catch((err) => {
             setSaveState("idle");
-            onNotify(String(err || "Gagal menyimpan pengaturan HUD Kabin."), true);
+            onNotify(String(err || "Gagal menyimpan pengaturan Cabin HUD."), true);
           });
       }, 180);
     },
@@ -347,7 +347,7 @@ export function CabinHudSettingsSection({ onNotify }: Props) {
     try {
       const fresh = await invoke<HudSettings>("reset_hud_settings");
       setSettings(fresh);
-      onNotify("Pengaturan HUD Kabin dikembalikan ke bawaan.");
+      onNotify("Pengaturan Cabin HUD dikembalikan ke bawaan.");
     } catch (err) {
       onNotify(String(err || "Gagal mereset pengaturan HUD."), true);
     }
@@ -378,7 +378,7 @@ export function CabinHudSettingsSection({ onNotify }: Props) {
         persistSettings({ ...settings, editHotkeyVk: vk, editHotkeyMod: mod });
       }
       setCapturingKey(null);
-      onNotify(`Tombol pintasan diubah ke ${formatHotkeyLabel(vk, mod)}.`);
+      onNotify(`Shortcut diubah ke ${formatHotkeyLabel(vk, mod)}.`);
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
@@ -423,7 +423,7 @@ export function CabinHudSettingsSection({ onNotify }: Props) {
   if (loading) {
     return (
       <div className="p-6 rounded-2xl bg-slate-900/80 border border-slate-800 text-xs text-slate-400">
-        Memuat pengaturan HUD Kabin...
+        Memuat pengaturan Cabin HUD...
       </div>
     );
   }
@@ -437,7 +437,7 @@ export function CabinHudSettingsSection({ onNotify }: Props) {
             <div className="flex items-center gap-2.5">
               <Monitor className="w-5 h-5 text-sky-400" />
               <h3 className="text-sm font-bold text-slate-100 uppercase tracking-wider">
-                HUD Kabin In-Game
+                Cabin HUD In-Game
               </h3>
               {saveState === "saved" && (
                 <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 flex items-center gap-1">
@@ -519,7 +519,7 @@ export function CabinHudSettingsSection({ onNotify }: Props) {
           >
             {!settings.enabled ? (
               <div className="w-full py-8 text-center text-xs text-slate-500 italic">
-                HUD Kabin sedang dimatikan. Aktifkan atau tekan {formatHotkeyLabel(settings.toggleHotkeyVk, settings.toggleHotkeyMod)} di dalam game.
+                Cabin HUD sedang dimatikan. Aktifkan atau tekan {formatHotkeyLabel(settings.toggleHotkeyVk, settings.toggleHotkeyMod)} di dalam game.
               </div>
             ) : settings.layout !== "vertical" ? (
               <div
@@ -861,14 +861,14 @@ export function CabinHudSettingsSection({ onNotify }: Props) {
         <div className="flex items-center gap-2.5">
           <Palette className="w-5 h-5 text-sky-400" />
           <h3 className="text-sm font-bold text-slate-100 uppercase tracking-wider">
-            Tampilan, Tata Letak &amp; Tombol Pintasan
+            Tampilan, Layout &amp; Shortcut / Keybind
           </h3>
         </div>
 
         {/* Layout Mode + Theme Presets */}
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           <div className="space-y-2">
-            <label className="text-xs font-semibold text-slate-300">Mode Tata Letak</label>
+            <label className="text-xs font-semibold text-slate-300">Mode Layout</label>
             <div className="grid grid-cols-2 gap-2">
               {[
                 { id: "full_top" as const, label: "Bar Penuh (Atas)", icon: Rows2 },
@@ -925,7 +925,7 @@ export function CabinHudSettingsSection({ onNotify }: Props) {
         {(settings.layout === "full_top" || settings.layout === "full_bottom") && (
           <div className="p-4 rounded-xl bg-slate-950/70 border border-slate-800 space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-              <span className="font-semibold text-slate-300">Perataan Isi Bar Penuh</span>
+              <span className="font-semibold text-slate-300">Alignment Bar Penuh</span>
               <span className="text-[11px] text-slate-400">
                 Bisa juga diganti langsung saat mode atur di dalam game
               </span>

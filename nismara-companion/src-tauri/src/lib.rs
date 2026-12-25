@@ -700,6 +700,15 @@ fn migrate_legacy_plugin_files(plugin_dir: &Path, user_data_dir: &Path) {
 
 /// Checks a candidate game installation root for Windows/Proton (.exe), Linux Native, or macOS (.app)
 fn probe_game_directory(candidate: &Path, app_name: &str, exe_stem: &str) -> Option<(PathBuf, PathBuf, PathBuf, PathBuf)> {
+    // If user selected or pasted a direct executable file path, probe its parent directory
+    let owned_parent: PathBuf;
+    let candidate = if candidate.is_file() {
+        owned_parent = candidate.parent()?.to_path_buf();
+        owned_parent.as_path()
+    } else {
+        candidate
+    };
+
     let win_exe_name = format!("{}.exe", exe_stem);
 
     // 1. Windows / Steam Proton layout: <root>/bin/win_x64/<exe>.exe
@@ -744,6 +753,28 @@ fn probe_game_directory(candidate: &Path, app_name: &str, exe_stem: &str) -> Opt
     }
 
     None
+}
+
+fn is_plugin_binary_outdated(src: &Path, installed: &Path) -> bool {
+    if let (Some(s_hash), Some(d_hash)) = (
+        security::sha256_file_hex_upper(src),
+        security::sha256_file_hex_upper(installed),
+    ) {
+        return s_hash != d_hash;
+    }
+
+    if let (Ok(src_meta), Ok(dst_meta)) = (fs::metadata(src), fs::metadata(installed)) {
+        let is_newer = match (src_meta.modified(), dst_meta.modified()) {
+            (Ok(s_mod), Ok(d_mod)) => s_mod
+                .duration_since(d_mod)
+                .map(|d| d.as_secs() > 2)
+                .unwrap_or(false),
+            _ => false,
+        };
+        return src_meta.len() != dst_meta.len() || is_newer;
+    }
+
+    false
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) {
@@ -1169,20 +1200,7 @@ fn detect_games(
         let mut plugin_outdated = false;
         if plugin_found {
             if let Some(src) = find_bundled_plugin_source(binary_name) {
-                if let (Ok(src_meta), Ok(dst_meta)) =
-                    (fs::metadata(&src), fs::metadata(&plugin_file))
-                {
-                    let is_newer = match (src_meta.modified(), dst_meta.modified()) {
-                        (Ok(s_mod), Ok(d_mod)) => s_mod
-                            .duration_since(d_mod)
-                            .map(|d| d.as_secs() > 2)
-                            .unwrap_or(false),
-                        _ => false,
-                    };
-                    if src_meta.len() != dst_meta.len() || is_newer {
-                        plugin_outdated = true;
-                    }
-                }
+                plugin_outdated = is_plugin_binary_outdated(&src, &plugin_file);
             }
         }
 
@@ -1541,7 +1559,7 @@ async fn start_discord_login() -> Result<DiscordLoginInitPayload, String> {
             .to_string();
 
         if session_id.is_empty() || auth_url.is_empty() {
-            return Err("Server tidak mengembalikan tautan otorisasi Discord.".to_string());
+            return Err("Server tidak mengembalikan link otorisasi Discord.".to_string());
         }
 
         let _ = tauri_plugin_opener::open_url(&auth_url, None::<&str>);
@@ -1966,69 +1984,101 @@ async fn install_plugin(
     .map_err(|e| format!("Install plugin error: {}", e))?
 }
 
+fn sync_plugins_to_games_blocking(
+    custom_ets2_path: Option<&str>,
+    custom_ats_path: Option<&str>,
+) -> (Vec<String>, Vec<String>) {
+    let steam_path_opt = get_steam_path();
+    let libraries = if let Some(ref sp) = steam_path_opt {
+        get_all_steam_library_folders(sp)
+    } else {
+        Vec::new()
+    };
+
+    let games = detect_games(&libraries, custom_ets2_path, custom_ats_path, None, None);
+
+    let mut reports = Vec::new();
+    let mut warnings = Vec::new();
+    let mut installed_game_count = 0usize;
+
+    for game in games {
+        if !game.is_installed || game.plugin_path.is_empty() {
+            continue;
+        }
+        installed_game_count += 1;
+
+        let binary_name = Path::new(&game.plugin_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("NismaraTracker.dll");
+
+        let Some(src) = find_bundled_plugin_source(binary_name) else {
+            let msg = format!("{}: File tracker sumber tidak ditemukan.", game.name);
+            companion_log("WARN ", &format!("[PLUGIN SYNC] {}", msg));
+            warnings.push(msg);
+            continue;
+        };
+
+        if game.is_running {
+            if game.plugin_outdated || !game.plugin_installed {
+                let msg = format!(
+                    "{}: Game sedang berjalan. Tutup game lalu sync ulang tracker.",
+                    game.name
+                );
+                companion_log("WARN ", &format!("[PLUGIN SYNC] {}", msg));
+                warnings.push(msg);
+            }
+            continue;
+        }
+
+        if !game.plugin_installed || game.plugin_outdated {
+            let dest_dir = PathBuf::from(&game.plugin_dir);
+            let dest_file = PathBuf::from(&game.plugin_path);
+            if let Err(e) = fs::create_dir_all(&dest_dir) {
+                let msg = format!("{}: Gagal membuat folder plugins.", game.name);
+                companion_log("WARN ", &format!("[PLUGIN SYNC] {} ({})", msg, e));
+                warnings.push(msg);
+                continue;
+            }
+
+            match fs::copy(&src, &dest_file) {
+                Ok(_) => {
+                    let user_data_dir = PathBuf::from(&game.user_data_dir);
+                    migrate_legacy_plugin_files(&dest_dir, &user_data_dir);
+                    let msg = format!("{}: Tracker in-game berhasil di-sync ke versi terbaru.", game.name);
+                    companion_log("INFO ", &format!("[PLUGIN SYNC] {}", msg));
+                    reports.push(msg);
+                }
+                Err(e) => {
+                    let msg = format!(
+                        "{}: Gagal menyalin file tracker. Pastikan game sudah ditutup.",
+                        game.name
+                    );
+                    companion_log("WARN ", &format!("[PLUGIN SYNC] {} ({})", msg, e));
+                    warnings.push(msg);
+                }
+            }
+        }
+    }
+
+    if installed_game_count == 0 {
+        let msg = "Folder game ETS2/ATS belum terdeteksi. Atur lokasi folder game di menu Settings lalu klik Sync Tracker.".to_string();
+        companion_log("WARN ", &format!("[PLUGIN SYNC] {}", msg));
+        warnings.push(msg);
+    }
+
+    (reports, warnings)
+}
+
 #[tauri::command]
 async fn auto_sync_plugins(
     custom_ets2_path: Option<String>,
     custom_ats_path: Option<String>,
 ) -> Result<Vec<String>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let steam_path_opt = get_steam_path();
-        let libraries = if let Some(ref sp) = steam_path_opt {
-            get_all_steam_library_folders(sp)
-        } else {
-            Vec::new()
-        };
-
-        let games = detect_games(
-            &libraries,
-            custom_ets2_path.as_deref(),
-            custom_ats_path.as_deref(),
-            None,
-            None,
-        );
-
-        let mut reports = Vec::new();
-
-        for game in games {
-            if !game.is_installed || game.plugin_path.is_empty() {
-                continue;
-            }
-
-            let binary_name = Path::new(&game.plugin_path)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("NismaraTracker.dll");
-
-            if let Some(src) = find_bundled_plugin_source(binary_name) {
-                if game.is_running {
-                    if game.plugin_outdated {
-                        reports.push(format!("{}: Game sedang berjalan (tutup game untuk memperbarui {}).", game.name, binary_name));
-                    }
-                    continue;
-                }
-
-                if !game.plugin_installed || game.plugin_outdated {
-                    let dest_dir = PathBuf::from(&game.plugin_dir);
-                    let dest_file = PathBuf::from(&game.plugin_path);
-                    if let Err(e) = fs::create_dir_all(&dest_dir) {
-                        reports.push(format!("{}: Gagal membuat folder plugins: {}", game.name, e));
-                        continue;
-                    }
-
-                    match fs::copy(&src, &dest_file) {
-                        Ok(_) => {
-                            let user_data_dir = PathBuf::from(&game.user_data_dir);
-                            migrate_legacy_plugin_files(&dest_dir, &user_data_dir);
-                            reports.push(format!("{}: Plugin {} otomatis diperbarui ke versi terbaru!", game.name, binary_name));
-                        }
-                        Err(e) => {
-                            reports.push(format!("{}: Gagal menyalin {}: {}", game.name, binary_name, e));
-                        }
-                    }
-                }
-            }
-        }
-
+        let (mut reports, warnings) =
+            sync_plugins_to_games_blocking(custom_ets2_path.as_deref(), custom_ats_path.as_deref());
+        reports.extend(warnings);
         Ok(reports)
     })
     .await
@@ -2039,7 +2089,7 @@ async fn auto_sync_plugins(
 async fn check_plugin_update() -> Result<plugin_updater::PluginUpdateCheck, String> {
     tauri::async_runtime::spawn_blocking(plugin_updater::check_plugin_update_blocking)
         .await
-        .map_err(|_| "Gagal memeriksa pembaruan pelacak.".to_string())?
+        .map_err(|_| "Gagal mengecek update tracker.".to_string())?
 }
 
 #[tauri::command]
@@ -2050,14 +2100,20 @@ async fn apply_plugin_update(
     let (version, web_ui_updated) =
         tauri::async_runtime::spawn_blocking(plugin_updater::apply_plugin_update_blocking)
             .await
-            .map_err(|_| "Gagal memasang pembaruan pelacak.".to_string())??;
+            .map_err(|_| "Gagal memasang update tracker.".to_string())??;
 
-    let sync_reports = auto_sync_plugins(custom_ets2_path, custom_ats_path).await?;
+    let (sync_reports, sync_warnings) = tauri::async_runtime::spawn_blocking(move || {
+        sync_plugins_to_games_blocking(custom_ets2_path.as_deref(), custom_ats_path.as_deref())
+    })
+    .await
+    .map_err(|_| "Gagal melakukan sync tracker ke folder game.".to_string())?;
+
     Ok(plugin_updater::PluginApplyResult {
         updated: true,
         version,
         web_ui_updated,
         sync_reports,
+        sync_warnings,
     })
 }
 
@@ -2298,7 +2354,26 @@ fn prepare_for_update(allow: bool) {
 }
 
 #[tauri::command]
-fn launch_client(client_id: String, custom_path: Option<String>, window: tauri::WebviewWindow) -> Result<String, String> {
+fn launch_client(
+    client_id: String,
+    custom_path: Option<String>,
+    custom_ets2_path: Option<String>,
+    custom_ats_path: Option<String>,
+    window: tauri::WebviewWindow,
+) -> Result<String, String> {
+    let eff_ets2 = if client_id == "ets2" {
+        custom_path.as_deref().or(custom_ets2_path.as_deref())
+    } else {
+        custom_ets2_path.as_deref()
+    };
+    let eff_ats = if client_id == "ats" {
+        custom_path.as_deref().or(custom_ats_path.as_deref())
+    } else {
+        custom_ats_path.as_deref()
+    };
+    // Ensure latest tracker binary is synced to non-running game plugins/ before launch
+    let (_sync_ok, _sync_warn) = sync_plugins_to_games_blocking(eff_ets2, eff_ats);
+
     match client_id.as_str() {
         "ets2" => {
             if let Some(ref path) = custom_path {
@@ -2575,7 +2650,7 @@ async fn capture_controller_button(
 
 #[tauri::command]
 fn launch_game(game_id: String, window: tauri::WebviewWindow) -> Result<String, String> {
-    launch_client(game_id, None, window)
+    launch_client(game_id, None, None, None, window)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -2797,4 +2872,65 @@ pub fn run() {
                 }
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probe_game_directory_accepts_direct_exe_path() {
+        let base = std::env::temp_dir().join(format!(
+            "nismara_probe_exe_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let bin_dir = base.join("bin").join("win_x64");
+        fs::create_dir_all(&bin_dir).expect("create bin_dir");
+        let exe_path = bin_dir.join("amtrucks.exe");
+        fs::write(&exe_path, b"stub").expect("write stub exe");
+
+        let found = probe_game_directory(&exe_path, "American Truck Simulator", "amtrucks")
+            .expect("should detect game from direct exe path");
+        assert_eq!(found.0, base);
+        assert_eq!(found.1, exe_path);
+        assert_eq!(found.2, bin_dir.join("plugins"));
+        assert_eq!(found.3, bin_dir.join("plugins").join("NismaraTracker.dll"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sha256_plugin_outdated_detects_same_size_different_content() {
+        let base = std::env::temp_dir().join(format!(
+            "nismara_hash_outdated_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).expect("create base");
+        let src = base.join("src.dll");
+        let installed = base.join("installed.dll");
+
+        fs::write(&src, b"PLUGIN_V1012").expect("write src");
+        fs::write(&installed, b"PLUGIN_V1011").expect("write installed");
+        assert!(is_plugin_binary_outdated(&src, &installed));
+
+        fs::write(&installed, b"PLUGIN_V1012").expect("write matching");
+        assert!(!is_plugin_binary_outdated(&src, &installed));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn plugin_apply_result_serializes_sync_warnings() {
+        let res = plugin_updater::PluginApplyResult {
+            updated: true,
+            version: "1.0.12-beta".to_string(),
+            web_ui_updated: true,
+            sync_reports: vec![],
+            sync_warnings: vec!["American Truck Simulator: Gagal menyalin file tracker.".to_string()],
+        };
+        let json = serde_json::to_value(&res).expect("serialize");
+        assert_eq!(json["sync_warnings"].as_array().unwrap().len(), 1);
+    }
 }

@@ -224,7 +224,7 @@ export function PhoneCustomizationSection({ onNotify }: Props) {
         setState(updated);
         onNotify(`Tombol buka HP diubah menjadi ${formatHotkeyLabel(vk, mod)}.`);
       } catch (err) {
-        onNotify(String(err || "Gagal menyimpan tombol pintasan."), true);
+        onNotify(String(err || "Gagal menyimpan shortcut."), true);
       }
     };
 
@@ -245,7 +245,7 @@ export function PhoneCustomizationSection({ onNotify }: Props) {
         setState(updated);
         onNotify(`Tombol buka HP diubah menjadi ${formatHotkeyLabel(vk, mod)}.`);
       } catch (err) {
-        onNotify(String(err || "Gagal menyimpan tombol pintasan."), true);
+        onNotify(String(err || "Gagal menyimpan shortcut."), true);
       }
     };
 
@@ -306,9 +306,9 @@ export function PhoneCustomizationSection({ onNotify }: Props) {
         controllerLabel: "",
       });
       setState(updated);
-      onNotify("Pintasan gamepad/setir dihapus.");
+      onNotify("Shortcut gamepad/setir dihapus.");
     } catch (err) {
-      onNotify(String(err || "Gagal menghapus pintasan controller."), true);
+      onNotify(String(err || "Gagal menghapus shortcut controller."), true);
     }
   };
 
@@ -332,7 +332,7 @@ export function PhoneCustomizationSection({ onNotify }: Props) {
   const handleDownloadUrl = async () => {
     const clean = urlInput.trim();
     if (!clean) {
-      onNotify("Masukkan tautan gambar terlebih dulu.", true);
+      onNotify("Masukkan link gambar terlebih dulu.", true);
       return;
     }
     setBusyUrl(true);
@@ -428,7 +428,7 @@ export function PhoneCustomizationSection({ onNotify }: Props) {
         <div className="space-y-1">
           <h4 className="text-sm font-bold text-white flex items-center gap-2">
             <Keyboard className="w-4 h-4 text-sky-400" />
-            <span>Pintasan Buka Companion Phone</span>
+            <span>Shortcut Buka Companion Phone</span>
           </h4>
           <p className="text-xs text-slate-400">
             Atur tombol keyboard, mouse, gamepad, atau steering wheel untuk membuka Companion Phone di dalam game. Perubahan langsung aktif tanpa restart game.
@@ -543,7 +543,7 @@ export function PhoneCustomizationSection({ onNotify }: Props) {
               <span>Wallpaper Companion Phone</span>
             </h4>
             <p className="text-xs text-slate-400">
-              Pilih foto dari PC, ambil langsung dari screenshot ETS2/ATS, atau unduh dari tautan gambar.
+              Pilih foto dari PC, ambil langsung dari screenshot ETS2/ATS, atau unduh dari link gambar.
             </p>
           </div>
 
@@ -602,7 +602,7 @@ export function PhoneCustomizationSection({ onNotify }: Props) {
               type="text"
               value={urlInput}
               onChange={(e) => setUrlInput(e.target.value)}
-              placeholder="Tempel tautan gambar https://..."
+              placeholder="Tempel link gambar https://..."
               className="flex-1 min-w-0 rounded-xl bg-slate-950/70 border border-slate-700/80 px-3 py-2 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-sky-400"
             />
             <button

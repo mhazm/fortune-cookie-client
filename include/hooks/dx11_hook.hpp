@@ -9,6 +9,7 @@
 #endif
 #include <dinput.h>
 #include <atomic>
+#include <cstdint>
 #include <thread>
 
 namespace nismara::hooks {
@@ -65,12 +66,14 @@ public:
     ID3D11DeviceContext* GetContext() const noexcept { return context_; }
 
 private:
+    static constexpr size_t kMaxHookSlots = 4;
+
     struct ExtractedSwapChainTargets {
-        void* present[2]{nullptr, nullptr};
+        void* present[kMaxHookSlots]{};
         size_t present_count{0};
-        void* present1[2]{nullptr, nullptr};
+        void* present1[kMaxHookSlots]{};
         size_t present1_count{0};
-        void* resize_buffers[2]{nullptr, nullptr};
+        void* resize_buffers[kMaxHookSlots]{};
         size_t resize_count{0};
     };
 
@@ -90,33 +93,28 @@ private:
     void CreateRenderTarget(IDXGISwapChain* swap_chain);
     void CleanupRenderTarget();
     void RenderOverlayForSwapChain(IDXGISwapChain* swap_chain, const char* source_name);
+    void HandleResizeBuffers(IDXGISwapChain* swap_chain);
+
+    static PresentFn GetPresentDetourForSlot(size_t slot);
+    static Present1Fn GetPresent1DetourForSlot(size_t slot);
+    static ResizeBuffersFn GetResizeBuffersDetourForSlot(size_t slot);
 
     static bool IsRealGameSwapChain(IDXGISwapChain* swap_chain, DXGI_SWAP_CHAIN_DESC* out_desc);
     static bool IsMouseDevice(IDirectInputDevice8W* device);
     static void MarkNonMouseDevice(IDirectInputDevice8W* device);
     static bool IsKnownNonMouseDevice(IDirectInputDevice8W* device);
 
-    // DirectX 11 Detours (Primary + Secondary VTable slots for proxy dxgi.dll / Flip-Model)
-    static HRESULT STDMETHODCALLTYPE HookedPresent(IDXGISwapChain* swap_chain, UINT sync_interval, UINT flags);
-    static HRESULT STDMETHODCALLTYPE HookedPresentAlt(IDXGISwapChain* swap_chain, UINT sync_interval, UINT flags);
-    static HRESULT STDMETHODCALLTYPE HookedPresent1(
+    // DirectX 11 Detours (Multi-slot VTable / chain-recovery detours for proxy dxgi.dll / Flip-Model / HaulMP)
+    template <size_t Slot>
+    static HRESULT STDMETHODCALLTYPE HookedPresentSlot(IDXGISwapChain* swap_chain, UINT sync_interval, UINT flags);
+    template <size_t Slot>
+    static HRESULT STDMETHODCALLTYPE HookedPresent1Slot(
         IDXGISwapChain1* swap_chain,
         UINT sync_interval,
         UINT present_flags,
         const DXGI_PRESENT_PARAMETERS* present_params);
-    static HRESULT STDMETHODCALLTYPE HookedPresent1Alt(
-        IDXGISwapChain1* swap_chain,
-        UINT sync_interval,
-        UINT present_flags,
-        const DXGI_PRESENT_PARAMETERS* present_params);
-    static HRESULT STDMETHODCALLTYPE HookedResizeBuffers(
-        IDXGISwapChain* swap_chain,
-        UINT buffer_count,
-        UINT width,
-        UINT height,
-        DXGI_FORMAT new_format,
-        UINT swap_chain_flags);
-    static HRESULT STDMETHODCALLTYPE HookedResizeBuffersAlt(
+    template <size_t Slot>
+    static HRESULT STDMETHODCALLTYPE HookedResizeBuffersSlot(
         IDXGISwapChain* swap_chain,
         UINT buffer_count,
         UINT width,
@@ -138,12 +136,9 @@ private:
         LPDWORD pdw_in_out,
         DWORD dw_flags);
 
-    PresentFn original_present_{nullptr};
-    PresentFn original_present_alt_{nullptr};
-    Present1Fn original_present1_{nullptr};
-    Present1Fn original_present1_alt_{nullptr};
-    ResizeBuffersFn original_resize_buffers_{nullptr};
-    ResizeBuffersFn original_resize_buffers_alt_{nullptr};
+    std::atomic<PresentFn> original_present_[kMaxHookSlots]{};
+    std::atomic<Present1Fn> original_present1_[kMaxHookSlots]{};
+    std::atomic<ResizeBuffersFn> original_resize_buffers_[kMaxHookSlots]{};
     SetCursorPosFn original_set_cursor_pos_{nullptr};
     ClipCursorFn original_clip_cursor_{nullptr};
     DIAcquireFn original_di_acquire_{nullptr};

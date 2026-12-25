@@ -296,7 +296,7 @@ pub fn list_recent_game_screenshots(
 pub fn download_wallpaper_from_https_url(data_dir: &Path, raw_url: &str) -> Result<String, String> {
     let url = raw_url.trim();
     if !url.starts_with("https://") {
-        return Err("Gunakan tautan gambar yang diawali https://".to_string());
+        return Err("Gunakan link gambar yang diawali https://".to_string());
     }
     let after_scheme = &url["https://".len()..];
     let host_port = after_scheme.split('/').next().unwrap_or("");
@@ -332,7 +332,7 @@ pub fn download_wallpaper_from_https_url(data_dir: &Path, raw_url: &str) -> Resu
             .output()
             .map_err(|_| "Gagal memulai unduhan gambar.".to_string())?;
         if !output.status.success() {
-            return Err("Gagal mengunduh gambar. Periksa tautan atau koneksi Anda.".to_string());
+            return Err("Gagal mengunduh gambar. Periksa link atau koneksi Anda.".to_string());
         }
         return import_wallpaper_bytes(data_dir, &output.stdout);
     }
@@ -353,7 +353,7 @@ pub fn download_wallpaper_from_https_url(data_dir: &Path, raw_url: &str) -> Resu
             .output()
             .map_err(|_| "Gagal memulai unduhan gambar.".to_string())?;
         if !output.status.success() {
-            return Err("Gagal mengunduh gambar. Periksa tautan atau koneksi Anda.".to_string());
+            return Err("Gagal mengunduh gambar. Periksa link atau koneksi Anda.".to_string());
         }
         import_wallpaper_bytes(data_dir, &output.stdout)
     }

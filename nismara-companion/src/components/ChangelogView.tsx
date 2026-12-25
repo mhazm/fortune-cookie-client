@@ -50,19 +50,19 @@ const PRODUCT_TABS: {
     id: "web",
     label: "Website Transport",
     notice:
-      "Pembaruan website aktif otomatis di transport.nismara.web.id.",
+      "Update website aktif otomatis di transport.nismara.web.id.",
   },
   {
     id: "natasya",
     label: "Bot Natasya",
     notice:
-      "Pembaruan Bot Natasya aktif langsung di server Discord Nismara Transport.",
+      "Update Bot Natasya aktif langsung di server Discord Nismara Transport.",
   },
   {
     id: "tracker",
     label: "Nismara Companion",
     notice:
-      "Pembaruan aplikasi Nismara Companion dan pelacak dalam game ETS2 / ATS.",
+      "Update aplikasi Nismara Companion dan tracker in-game ETS2 / ATS.",
   },
 ];
 
@@ -380,7 +380,7 @@ export default function ChangelogView({
                   Belum ada catatan perubahan untuk {activeMeta.label}
                 </p>
                 <p className="text-xs text-slate-400 max-w-md mx-auto">
-                  Catatan pembaruan terbaru akan muncul otomatis di sini.
+                  Catatan update terbaru akan muncul otomatis di sini.
                 </p>
               </div>
             ) : (

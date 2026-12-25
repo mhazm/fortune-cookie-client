@@ -271,7 +271,7 @@ void UpdateCumulativeWear(
     // - Natural road/mileage wear in ETS2/ATS (especially 1.49+ permanent wear) creeps up in tiny ticks (< 0.002 = 0.2%).
     // - Cargo (comp_group == 2) has no natural road wear, so any positive delta counts once seeded.
     // - Wheel/tire wear (`wear_wheels`, `wear_trailer_wheels`) is excluded from vehicle/trailer crash damage (Trucky parity).
-    constexpr float kMinImpactWearDelta = 0.002f; // 0.2% discrete jump in a single tick
+    constexpr float kMinImpactWearDelta = 0.0005f; // 0.05% discrete jump per frame (ignores <0.001% natural road wear, catches multi-frame scrapes)
     const bool world_ready = !s.is_paused && s.is_driving_in_world;
     const bool in_spawn_grace = world_ready && IsWearBaselineGraceActive(s);
 
@@ -295,8 +295,9 @@ void UpdateCumulativeWear(
     if (s.job_active && current_w > prev_w) {
         const float delta = current_w - prev_w;
         const bool counts_as_damage = (comp_group == 2) ? (delta > 0.0f) : (delta >= kMinImpactWearDelta);
+        const float max_accum = (comp_group == 2) ? 1.0f : 10.0f; // Cargo max 100%; vehicle/trailer cumulative up to 1000% across F7 repairs
         if (counts_as_damage) {
-            accum_w = std::clamp(accum_w + delta, 0.0f, 1.0f);
+            accum_w = std::clamp(accum_w + delta, 0.0f, max_accum);
             if (delta * 100.0f >= 0.5f) {
                 RecordCollisionWearDelta(comp_group, delta * 100.0f, s.pos_x, s.pos_z);
             }
@@ -339,6 +340,24 @@ bool FlushPendingCollisionIfReady(bool force) {
     bool pushed = false;
     nismara::core::TelemetryState::Instance().Write([&](nismara::core::TelemetrySnapshot& s) {
         if (s.job_active && s.job_incidents.size() < 200) {
+            if (bucket.chassis_delta_pct > 0.0f) {
+                s.job_accum_vehicle_damage = std::clamp(
+                    std::max(s.job_accum_vehicle_damage, bucket.chassis_delta_pct / 100.0f),
+                    0.0f,
+                    10.0f);
+            }
+            if (bucket.trailer_delta_pct > 0.0f) {
+                s.job_accum_trailer_damage = std::clamp(
+                    std::max(s.job_accum_trailer_damage, bucket.trailer_delta_pct / 100.0f),
+                    0.0f,
+                    10.0f);
+            }
+            if (bucket.cargo_delta_pct > 0.0f) {
+                s.job_accum_cargo_damage = std::clamp(
+                    std::max(s.job_accum_cargo_damage, bucket.cargo_delta_pct / 100.0f),
+                    0.0f,
+                    1.0f);
+            }
             s.job_incidents.push_back(ev);
             pushed = true;
         }
@@ -487,9 +506,9 @@ void ApplyLocalVaultResumeToSnapshot(
     ResetTrailerWearBaselines(s);
     s.job_prev_cargo_damage = -1.0f;
     ArmWearBaselineGraceWindow(3);
-    s.job_accum_wear_engine = 0.0f;
-    s.job_accum_wear_transmission = 0.0f;
-    s.job_accum_wear_cabin = 0.0f;
+    s.job_accum_wear_engine = s.job_accum_vehicle_damage;
+    s.job_accum_wear_transmission = s.job_accum_vehicle_damage;
+    s.job_accum_wear_cabin = s.job_accum_vehicle_damage;
     s.job_accum_wear_chassis = s.job_accum_vehicle_damage;
     s.job_accum_wear_wheels = 0.0f;
     ResetTrailerWearAccumulators(s, s.job_accum_trailer_damage);

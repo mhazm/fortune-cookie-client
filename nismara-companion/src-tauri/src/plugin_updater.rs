@@ -64,6 +64,8 @@ pub struct PluginApplyResult {
     pub version: String,
     pub web_ui_updated: bool,
     pub sync_reports: Vec<String>,
+    #[serde(default)]
+    pub sync_warnings: Vec<String>,
 }
 
 pub fn get_writable_resources_dir() -> PathBuf {
@@ -254,7 +256,7 @@ fn decode_base64_standard(input: &str) -> Result<Vec<u8>, String> {
 fn decode_minisign_signature_text(sig_raw: &str) -> Result<String, String> {
     let trimmed = sig_raw.trim();
     if trimmed.is_empty() {
-        return Err("Tanda tangan pembaruan kosong.".to_string());
+        return Err("Signature update kosong.".to_string());
     }
     if trimmed.starts_with("untrusted comment:") {
         return Ok(trimmed.to_string());
@@ -280,25 +282,25 @@ pub fn verify_bytes_integrity_with_pubkey(
     let actual_sha256 = security::sha256_bytes_hex_upper(bytes);
     let expected_norm = expected_sha256.trim().to_uppercase();
     if expected_norm.len() != 64 || actual_sha256 != expected_norm {
-        return Err("Verifikasi keutuhan berkas pembaruan gagal. Silakan coba lagi.".to_string());
+        return Err("Verifikasi integritas file update gagal. Silakan coba lagi.".to_string());
     }
 
     let pubkey = minisign_verify::PublicKey::decode(pubkey_text)
         .map_err(|_| "Kunci verifikasi internal tidak valid.".to_string())?;
     let sig_text = decode_minisign_signature_text(minisign_sig_b64)?;
     let signature = minisign_verify::Signature::decode(&sig_text)
-        .map_err(|_| "Tanda tangan berkas pembaruan tidak valid.".to_string())?;
+        .map_err(|_| "Verifikasi keamanan file update gagal.".to_string())?;
 
     pubkey
         .verify(bytes, &signature, false)
-        .map_err(|_| "Tanda tangan keamanan pembaruan tidak cocok.".to_string())?;
+        .map_err(|_| "Verifikasi keamanan file update tidak cocok.".to_string())?;
 
     Ok(())
 }
 
 fn https_download_bytes(url: &str, timeout_secs: u32, max_bytes: usize) -> Result<Vec<u8>, String> {
     if !is_allowed_release_url(url) {
-        return Err("Alamat unduhan pembaruan tidak dikenali.".to_string());
+        return Err("Alamat download update tidak dikenali.".to_string());
     }
 
     let timeout_str = timeout_secs.to_string();
@@ -323,7 +325,7 @@ fn https_download_bytes(url: &str, timeout_secs: u32, max_bytes: usize) -> Resul
             ])
             .creation_flags(CREATE_NO_WINDOW)
             .output()
-            .map_err(|_| "Gagal menghubungi server pembaruan.".to_string())?
+            .map_err(|_| "Gagal menghubungi server update.".to_string())?
     };
 
     #[cfg(not(target_os = "windows"))]
@@ -342,14 +344,14 @@ fn https_download_bytes(url: &str, timeout_secs: u32, max_bytes: usize) -> Resul
                 url,
             ])
             .output()
-            .map_err(|_| "Gagal menghubungi server pembaruan.".to_string())?
+            .map_err(|_| "Gagal menghubungi server update.".to_string())?
     };
 
     if !output.status.success() {
-        return Err("Gagal mengunduh data pembaruan. Periksa koneksi internet Anda.".to_string());
+        return Err("Gagal mengunduh file update. Periksa koneksi internet Anda.".to_string());
     }
     if output.stdout.is_empty() || output.stdout.len() > max_bytes {
-        return Err("Ukuran berkas pembaruan tidak valid.".to_string());
+        return Err("Ukuran file update tidak valid.".to_string());
     }
     Ok(output.stdout)
 }
@@ -362,7 +364,7 @@ pub fn fetch_remote_manifest() -> Result<RemotePluginManifest, String> {
     let url = format!("{}?t={}", PLUGIN_MANIFEST_URL, ts);
     let bytes = https_download_bytes(&url, 15, 256 * 1024)?;
     serde_json::from_slice::<RemotePluginManifest>(&bytes)
-        .map_err(|_| "Data pembaruan pelacak belum tersedia.".to_string())
+        .map_err(|_| "Data update tracker belum tersedia.".to_string())
 }
 
 pub fn evaluate_manifest(
@@ -415,34 +417,34 @@ pub fn check_plugin_update_blocking() -> Result<PluginUpdateCheck, String> {
 pub fn safe_extract_tar_gz_replace(archive_bytes: &[u8], target_webui_dir: &Path) -> Result<(), String> {
     let parent = target_webui_dir
         .parent()
-        .ok_or_else(|| "Folder tujuan tampilan tidak valid.".to_string())?;
-    fs::create_dir_all(parent).map_err(|_| "Gagal menyiapkan folder tujuan pembaruan.".to_string())?;
+        .ok_or_else(|| "Folder tujuan UI in-game tidak valid.".to_string())?;
+    fs::create_dir_all(parent).map_err(|_| "Gagal menyiapkan folder tujuan update.".to_string())?;
 
     let tmp_dir = parent.join("web-ui.tmp");
     let bak_dir = parent.join("web-ui.bak");
 
     let _ = fs::remove_dir_all(&tmp_dir);
     fs::create_dir_all(&tmp_dir)
-        .map_err(|_| "Gagal membuat folder sementara pembaruan.".to_string())?;
+        .map_err(|_| "Gagal membuat folder sementara update.".to_string())?;
 
     let decoder = GzDecoder::new(Cursor::new(archive_bytes));
     let mut archive = Archive::new(decoder);
 
     let entries = archive
         .entries()
-        .map_err(|_| "Arsip tampilan tidak dapat dibaca.".to_string())?;
+        .map_err(|_| "Paket UI in-game tidak dapat dibaca.".to_string())?;
 
     for entry_res in entries {
-        let mut entry = entry_res.map_err(|_| "Isi arsip tampilan rusak.".to_string())?;
+        let mut entry = entry_res.map_err(|_| "Isi paket UI in-game rusak.".to_string())?;
         let entry_type = entry.header().entry_type();
         if entry_type.is_symlink() || entry_type.is_hard_link() {
             let _ = fs::remove_dir_all(&tmp_dir);
-            return Err("Arsip tampilan mengandung tautan tidak diizinkan.".to_string());
+            return Err("Paket UI in-game mengandung link tidak diizinkan.".to_string());
         }
 
         let rel_path = entry
             .path()
-            .map_err(|_| "Jalur berkas dalam arsip tidak valid.".to_string())?
+            .map_err(|_| "Path file dalam paket UI in-game tidak valid.".to_string())?
             .into_owned();
 
         let mut clean_rel = PathBuf::new();
@@ -452,7 +454,7 @@ pub fn safe_extract_tar_gz_replace(archive_bytes: &[u8], target_webui_dir: &Path
                 Component::CurDir => {}
                 Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                     let _ = fs::remove_dir_all(&tmp_dir);
-                    return Err("Arsip tampilan mengandung jalur berkas tidak aman.".to_string());
+                    return Err("Paket UI in-game mengandung path file tidak aman.".to_string());
                 }
             }
         }
@@ -464,22 +466,22 @@ pub fn safe_extract_tar_gz_replace(archive_bytes: &[u8], target_webui_dir: &Path
         let out_path = tmp_dir.join(&clean_rel);
         if entry_type.is_dir() {
             fs::create_dir_all(&out_path)
-                .map_err(|_| "Gagal membuat subfolder tampilan.".to_string())?;
+                .map_err(|_| "Gagal membuat subfolder UI in-game.".to_string())?;
         } else if entry_type.is_file() {
             if let Some(p) = out_path.parent() {
                 fs::create_dir_all(p)
-                    .map_err(|_| "Gagal menyiapkan subfolder tampilan.".to_string())?;
+                    .map_err(|_| "Gagal menyiapkan subfolder UI in-game.".to_string())?;
             }
             let mut out_file = fs::File::create(&out_path)
-                .map_err(|_| "Gagal menulis berkas tampilan baru.".to_string())?;
+                .map_err(|_| "Gagal menulis file UI in-game baru.".to_string())?;
             std::io::copy(&mut entry, &mut out_file)
-                .map_err(|_| "Gagal mengekstrak berkas tampilan baru.".to_string())?;
+                .map_err(|_| "Gagal mengekstrak file UI in-game baru.".to_string())?;
         }
     }
 
     if !tmp_dir.join("index.html").exists() {
         let _ = fs::remove_dir_all(&tmp_dir);
-        return Err("Paket tampilan tidak lengkap.".to_string());
+        return Err("Paket UI in-game tidak lengkap.".to_string());
     }
 
     let _ = fs::remove_dir_all(&bak_dir);
@@ -488,7 +490,7 @@ pub fn safe_extract_tar_gz_replace(archive_bytes: &[u8], target_webui_dir: &Path
         fs::rename(target_webui_dir, &bak_dir)
             .map_err(|_| {
                 let _ = fs::remove_dir_all(&tmp_dir);
-                "Gagal mengganti folder tampilan lama. Pastikan game sudah ditutup.".to_string()
+                "Gagal mengganti folder UI in-game lama. Pastikan game sudah ditutup.".to_string()
             })?;
     }
 
@@ -497,7 +499,7 @@ pub fn safe_extract_tar_gz_replace(archive_bytes: &[u8], target_webui_dir: &Path
             let _ = fs::rename(&bak_dir, target_webui_dir);
         }
         let _ = fs::remove_dir_all(&tmp_dir);
-        return Err("Gagal menerapkan tampilan baru.".to_string());
+        return Err("Gagal menerapkan UI in-game baru.".to_string());
     }
 
     let _ = fs::remove_dir_all(&bak_dir);
@@ -507,30 +509,30 @@ pub fn safe_extract_tar_gz_replace(archive_bytes: &[u8], target_webui_dir: &Path
 fn replace_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)
-            .map_err(|_| "Gagal menyiapkan folder tujuan pembaruan.".to_string())?;
+            .map_err(|_| "Gagal menyiapkan folder tujuan update.".to_string())?;
     }
 
     let tmp_path = target.with_extension("tmp");
     fs::write(&tmp_path, bytes)
-        .map_err(|_| "Gagal menyimpan berkas pembaruan sementara.".to_string())?;
+        .map_err(|_| "Gagal menyimpan file update sementara.".to_string())?;
 
     if target.exists() {
         let bak_path = target.with_extension("bak");
         let _ = fs::remove_file(&bak_path);
         fs::rename(target, &bak_path).map_err(|_| {
             let _ = fs::remove_file(&tmp_path);
-            "Berkas pelacak sedang digunakan. Tutup game terlebih dahulu lalu coba lagi.".to_string()
+            "File tracker sedang digunakan. Tutup game dulu lalu coba lagi.".to_string()
         })?;
         if fs::rename(&tmp_path, target).is_err() {
             let _ = fs::rename(&bak_path, target);
             let _ = fs::remove_file(&tmp_path);
-            return Err("Gagal mengganti berkas pelacak terbaru.".to_string());
+            return Err("Gagal mengganti file tracker terbaru.".to_string());
         }
         let _ = fs::remove_file(&bak_path);
     } else {
         fs::rename(&tmp_path, target).map_err(|_| {
             let _ = fs::remove_file(&tmp_path);
-            "Gagal memindahkan berkas pelacak terbaru.".to_string()
+            "Gagal memindahkan file tracker terbaru.".to_string()
         })?;
     }
 
@@ -541,7 +543,7 @@ pub fn apply_plugin_update_blocking() -> Result<(String, bool), String> {
     // 1. Refuse cleanly if ETS2 or ATS is running so game plugin DLL is never half-replaced
     if crate::is_process_running("eurotrucks2") || crate::is_process_running("amtrucks") {
         return Err(
-            "Tutup game ETS2 atau ATS terlebih dahulu sebelum memasang pembaruan pelacak."
+            "Tutup game ETS2 atau ATS dulu sebelum memasang update tracker."
                 .to_string(),
         );
     }
@@ -553,7 +555,7 @@ pub fn apply_plugin_update_blocking() -> Result<(String, bool), String> {
 
     if check.requires_companion_update {
         return Err(
-            "Pembaruan pelacak ini memerlukan versi Nismara Companion yang lebih baru. Perbarui aplikasi terlebih dahulu."
+            "Update tracker ini membutuhkan versi Nismara Companion yang lebih baru. Update aplikasi dulu."
                 .to_string(),
         );
     }
@@ -586,7 +588,7 @@ pub fn apply_plugin_update_blocking() -> Result<(String, bool), String> {
         resources_dir.join(PLUGIN_VERSION_FILENAME),
         format!("{}\n", clean_ver),
     )
-    .map_err(|_| "Gagal menyimpan informasi versi pelacak.".to_string())?;
+    .map_err(|_| "Gagal menyimpan info versi tracker.".to_string())?;
 
     crate::companion_log(
         "INFO ",

@@ -549,8 +549,8 @@ pub fn hydrate_ongoing_job_from_local_vault(
 
         let local_driven = json_f64_field(state, "drivenDistanceKm").max(0.0);
         let local_fuel = json_f64_field(state, "fuelUsedLiters").max(0.0);
-        let local_veh_dmg = json_f64_field(state, "accumVehicleDamage").clamp(0.0, 1.0);
-        let local_trl_dmg = json_f64_field(state, "accumTrailerDamage").clamp(0.0, 1.0);
+        let local_veh_dmg = json_f64_field(state, "accumVehicleDamage").clamp(0.0, 10.0);
+        let local_trl_dmg = json_f64_field(state, "accumTrailerDamage").clamp(0.0, 10.0);
         let local_crg_dmg = json_f64_field(state, "accumCargoDamage").clamp(0.0, 1.0);
         let local_stage = state
             .get("coachCurrentStage")
@@ -660,6 +660,31 @@ mod tests {
         assert!((oj["checkpoint"]["fuelUsedLiters"].as_f64().unwrap() - 64.5).abs() < 0.01);
         assert!((oj["checkpoint"]["accumVehicleDamage"].as_f64().unwrap() - 0.02).abs() < 0.001);
         assert!((oj["checkpoint"]["accumCargoDamage"].as_f64().unwrap() - 0.05).abs() < 0.001);
+
+        // Verify cumulative vehicle/trailer damage > 100% (e.g. 110% after F7 repair) is preserved
+        let vault_doc_over100 = serde_json::json!({
+            "serverJobId": "89",
+            "clientJobUuid": "uuid-89",
+            "sourceCity": "Sevilla",
+            "destinationCity": "Málaga",
+            "cargoName": "Rye",
+            "plannedDistanceKm": 223,
+            "jobCategory": "truck",
+            "state": {
+                "drivenDistanceKm": 210.0,
+                "fuelUsedLiters": 70.0,
+                "accumVehicleDamage": 1.1,
+                "accumTrailerDamage": 1.25,
+                "accumCargoDamage": 1.4
+            }
+        });
+        let sealed2 = security::seal_job_vault_blob(&vault_doc_over100.to_string(), token).expect("seal2");
+        fs::write(jobs_dir.join("active_ets2.nsmjob"), sealed2).expect("write vault2");
+        hydrate_ongoing_job_from_local_vault(&mut profile, &temp_dir, token);
+        let oj2 = &profile["driver"]["ongoingJob"];
+        assert!((oj2["checkpoint"]["accumVehicleDamage"].as_f64().unwrap() - 1.1).abs() < 0.001);
+        assert!((oj2["checkpoint"]["accumTrailerDamage"].as_f64().unwrap() - 1.25).abs() < 0.001);
+        assert!((oj2["checkpoint"]["accumCargoDamage"].as_f64().unwrap() - 1.0).abs() < 0.001);
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

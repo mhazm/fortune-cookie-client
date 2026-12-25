@@ -15,7 +15,9 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <d3d12.h>
 #include <string>
+#include <vector>
 
 namespace nismara::hooks {
 
@@ -116,8 +118,9 @@ inline HRESULT SafeCallResizeBuffers(
     }
 }
 
-inline void AddUniqueTarget(void* (&arr)[2], size_t& count, void* addr) {
-    if (addr == nullptr || count >= 2) {
+template <size_t N>
+inline void AddUniqueTarget(void* (&arr)[N], size_t& count, void* addr) {
+    if (addr == nullptr || count >= N) {
         return;
     }
     for (size_t i = 0; i < count; ++i) {
@@ -128,6 +131,18 @@ inline void AddUniqueTarget(void* (&arr)[2], size_t& count, void* addr) {
     arr[count++] = addr;
 }
 
+bool SafeReadMemoryBytes(const void* addr, uint8_t* out, size_t len) {
+    if (addr == nullptr || out == nullptr || len == 0) {
+        return false;
+    }
+    __try {
+        std::memcpy(out, addr, len);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 std::string WideToUtf8(const wchar_t* wstr) {
     if (!wstr || !*wstr) return {};
     const int len = WideCharToMultiByte(CP_UTF8, 0, wstr, -1, nullptr, 0, nullptr, nullptr);
@@ -135,6 +150,131 @@ std::string WideToUtf8(const wchar_t* wstr) {
     std::string out(static_cast<size_t>(len - 1), '\0');
     WideCharToMultiByte(CP_UTF8, 0, wstr, -1, out.data(), len, nullptr, nullptr);
     return out;
+}
+
+std::string FormatBytesHex(const uint8_t* bytes, size_t len) {
+    if (bytes == nullptr || len == 0) {
+        return "unreadable";
+    }
+    std::string out;
+    out.reserve(len * 3);
+    char buf[4] = {};
+    for (size_t i = 0; i < len; ++i) {
+        if (i > 0) out.push_back(' ');
+        std::snprintf(buf, sizeof(buf), "%02X", bytes[i]);
+        out.append(buf);
+    }
+    return out;
+}
+
+std::string FormatAddressModuleOffset(const void* addr) {
+    if (addr == nullptr) {
+        return "null";
+    }
+    HMODULE mod = nullptr;
+    if (GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCWSTR>(addr),
+            &mod) &&
+        mod != nullptr) {
+        wchar_t path[MAX_PATH] = {};
+        const DWORD n = GetModuleFileNameW(mod, path, MAX_PATH);
+        if (n > 0 && n < MAX_PATH) {
+            const wchar_t* base = wcsrchr(path, L'\\');
+            if (!base) base = wcsrchr(path, L'/');
+            base = base ? (base + 1) : path;
+            const uintptr_t offset =
+                reinterpret_cast<uintptr_t>(addr) - reinterpret_cast<uintptr_t>(mod);
+            char off_buf[32] = {};
+            std::snprintf(off_buf, sizeof(off_buf), "+0x%llX", static_cast<unsigned long long>(offset));
+            return WideToUtf8(base) + off_buf;
+        }
+    }
+    char addr_buf[32] = {};
+    std::snprintf(addr_buf, sizeof(addr_buf), "mem@0x%llX", static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(addr)));
+    return std::string(addr_buf);
+}
+
+bool IsAddressInOwnModule(const void* addr) {
+    if (addr == nullptr) {
+        return false;
+    }
+    HMODULE self_mod = nullptr;
+    HMODULE target_mod = nullptr;
+    if (!GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCWSTR>(&Dx11Hook::Instance),
+            &self_mod)) {
+        return false;
+    }
+    if (!GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCWSTR>(addr),
+            &target_mod)) {
+        return false;
+    }
+    return self_mod != nullptr && self_mod == target_mod;
+}
+
+void* ResolveExternalJumpTarget(const void* target_addr, const uint8_t bytes[16]) {
+    if (target_addr == nullptr || bytes == nullptr) {
+        return nullptr;
+    }
+    const uintptr_t base = reinterpret_cast<uintptr_t>(target_addr);
+    void* dest = nullptr;
+
+    if (bytes[0] == 0xE9) {
+        int32_t rel32 = 0;
+        std::memcpy(&rel32, bytes + 1, sizeof(rel32));
+        dest = reinterpret_cast<void*>(base + 5 + static_cast<intptr_t>(rel32));
+    } else if (bytes[0] == 0xFF && bytes[1] == 0x25) {
+        int32_t rel32 = 0;
+        std::memcpy(&rel32, bytes + 2, sizeof(rel32));
+        const void* ptr_addr = reinterpret_cast<const void*>(base + 6 + static_cast<intptr_t>(rel32));
+        if (!SafeReadMemoryBytes(ptr_addr, reinterpret_cast<uint8_t*>(&dest), sizeof(dest))) {
+            return nullptr;
+        }
+    } else {
+        return nullptr;
+    }
+
+    if (dest == nullptr || dest == target_addr || IsAddressInOwnModule(dest)) {
+        return nullptr;
+    }
+
+    MEMORY_BASIC_INFORMATION mbi = {};
+    if (VirtualQuery(dest, &mbi, sizeof(mbi)) == 0 || mbi.State != MEM_COMMIT) {
+        return nullptr;
+    }
+    const DWORD exec_mask =
+        PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    if ((mbi.Protect & exec_mask) == 0) {
+        return nullptr;
+    }
+
+    return dest;
+}
+
+std::string CollectKnownOverlayModules() {
+    static constexpr const wchar_t* kOverlayModules[] = {
+        L"haulmp_stub.dll",
+        L"core_ets2mp.dll",
+        L"core_atsmp.dll",
+        L"GameOverlayRenderer64.dll",
+        L"DiscordHook64.dll",
+        L"RTSSHooks64.dll",
+        L"SpecialK64.dll",
+        L"ReShade64.dll",
+        L"d3d11on12.dll",
+    };
+    std::string found;
+    for (const wchar_t* mod_name : kOverlayModules) {
+        if (GetModuleHandleW(mod_name) != nullptr) {
+            if (!found.empty()) found.push_back(',');
+            found.append(WideToUtf8(mod_name));
+        }
+    }
+    return found.empty() ? "none" : found;
 }
 
 std::string GetLoadedModulePathUtf8(const wchar_t* module_name) {
@@ -350,41 +490,119 @@ void Dx11Hook::WorkerThreadProc() {
         }
 
         // 1. Hook IDXGISwapChain::Present (#8), IDXGISwapChain1::Present1 (#22), and ResizeBuffers (#13)
-        //    across both Flip-Model (loaded dxgi.dll / SnowyMoon / ReShade / DXVK) and legacy DISCARD swapchains.
-        size_t hooked_present = 0;
-        if (targets.present_count >= 1 && targets.present[0] != nullptr) {
-            if (MH_CreateHook(
-                    targets.present[0],
-                    reinterpret_cast<LPVOID>(&Dx11Hook::HookedPresent),
-                    reinterpret_cast<LPVOID*>(&original_present_)) == MH_OK) {
-                ++hooked_present;
-            }
-        }
-        if (targets.present_count >= 2 && targets.present[1] != nullptr) {
-            if (MH_CreateHook(
-                    targets.present[1],
-                    reinterpret_cast<LPVOID>(&Dx11Hook::HookedPresentAlt),
-                    reinterpret_cast<LPVOID*>(&original_present_alt_)) == MH_OK) {
-                ++hooked_present;
-            }
-        }
+        //    across Flip-Model, legacy DISCARD, CreateDXGIFactory(1/2), and (if loaded) DX12 swapchains.
+        enum class HookKind { Present, Present1, Resize };
+        struct HookedTargetRecord {
+            void* target{nullptr};
+            size_t slot{0};
+            HookKind kind{HookKind::Present};
+            bool has_pre{false};
+            bool has_post{false};
+            uint8_t pre_bytes[16]{};
+            uint8_t post_bytes[16]{};
+        };
 
+        std::vector<HookedTargetRecord> hooked_records;
+        size_t hooked_present = 0;
         size_t hooked_present1 = 0;
-        if (targets.present1_count >= 1 && targets.present1[0] != nullptr) {
-            if (MH_CreateHook(
-                    targets.present1[0],
-                    reinterpret_cast<LPVOID>(&Dx11Hook::HookedPresent1),
-                    reinterpret_cast<LPVOID*>(&original_present1_)) == MH_OK) {
-                ++hooked_present1;
+        size_t hooked_resize = 0;
+
+        auto is_already_hooked = [&](void* target) -> bool {
+            for (const auto& rec : hooked_records) {
+                if (rec.target == target) {
+                    return true;
+                }
             }
+            return false;
+        };
+
+        auto get_detour = [&](HookKind kind, size_t slot) -> LPVOID {
+            switch (kind) {
+                case HookKind::Present:
+                    return reinterpret_cast<LPVOID>(GetPresentDetourForSlot(slot));
+                case HookKind::Present1:
+                    return reinterpret_cast<LPVOID>(GetPresent1DetourForSlot(slot));
+                case HookKind::Resize:
+                    return reinterpret_cast<LPVOID>(GetResizeBuffersDetourForSlot(slot));
+            }
+            return nullptr;
+        };
+
+        auto store_original = [&](HookKind kind, size_t slot, void* orig_raw) {
+            switch (kind) {
+                case HookKind::Present:
+                    original_present_[slot].store(reinterpret_cast<PresentFn>(orig_raw), std::memory_order_release);
+                    break;
+                case HookKind::Present1:
+                    original_present1_[slot].store(reinterpret_cast<Present1Fn>(orig_raw), std::memory_order_release);
+                    break;
+                case HookKind::Resize:
+                    original_resize_buffers_[slot].store(
+                        reinterpret_cast<ResizeBuffersFn>(orig_raw), std::memory_order_release);
+                    break;
+            }
+        };
+
+        auto try_install_hook = [&](HookKind kind, void* target, bool enable_immediately) -> bool {
+            if (target == nullptr || is_already_hooked(target)) {
+                return false;
+            }
+            size_t* count_ptr = &hooked_present;
+            if (kind == HookKind::Present1) count_ptr = &hooked_present1;
+            else if (kind == HookKind::Resize) count_ptr = &hooked_resize;
+
+            if (*count_ptr >= kMaxHookSlots) {
+                return false;
+            }
+
+            const size_t slot = *count_ptr;
+            LPVOID detour = get_detour(kind, slot);
+            if (detour == nullptr) {
+                return false;
+            }
+
+            HookedTargetRecord rec{};
+            rec.target = target;
+            rec.slot = slot;
+            rec.kind = kind;
+            rec.has_pre = SafeReadMemoryBytes(target, rec.pre_bytes, sizeof(rec.pre_bytes));
+
+            void* orig_raw = nullptr;
+            const MH_STATUS create_st = MH_CreateHook(target, detour, &orig_raw);
+            if (create_st != MH_OK) {
+                core::Logger::Instance().Warn(
+                    "DX11",
+                    "MH_CreateHook failed for " + FormatAddressModuleOffset(target) +
+                        " (status=" + std::to_string(static_cast<int>(create_st)) + ")");
+                return false;
+            }
+
+            store_original(kind, slot, orig_raw);
+
+            if (enable_immediately) {
+                const MH_STATUS en_st = MH_EnableHook(target);
+                if (en_st != MH_OK) {
+                    core::Logger::Instance().Warn(
+                        "DX11",
+                        "MH_EnableHook failed for " + FormatAddressModuleOffset(target) +
+                            " (status=" + std::to_string(static_cast<int>(en_st)) + ")");
+                    MH_RemoveHook(target);
+                    store_original(kind, slot, nullptr);
+                    return false;
+                }
+                rec.has_post = SafeReadMemoryBytes(target, rec.post_bytes, sizeof(rec.post_bytes));
+            }
+
+            hooked_records.push_back(rec);
+            ++(*count_ptr);
+            return true;
+        };
+
+        for (size_t i = 0; i < targets.present_count; ++i) {
+            try_install_hook(HookKind::Present, targets.present[i], false);
         }
-        if (targets.present1_count >= 2 && targets.present1[1] != nullptr) {
-            if (MH_CreateHook(
-                    targets.present1[1],
-                    reinterpret_cast<LPVOID>(&Dx11Hook::HookedPresent1Alt),
-                    reinterpret_cast<LPVOID*>(&original_present1_alt_)) == MH_OK) {
-                ++hooked_present1;
-            }
+        for (size_t i = 0; i < targets.present1_count; ++i) {
+            try_install_hook(HookKind::Present1, targets.present1[i], false);
         }
 
         if (hooked_present == 0 && hooked_present1 == 0) {
@@ -393,22 +611,8 @@ void Dx11Hook::WorkerThreadProc() {
             return;
         }
 
-        size_t hooked_resize = 0;
-        if (targets.resize_count >= 1 && targets.resize_buffers[0] != nullptr) {
-            if (MH_CreateHook(
-                    targets.resize_buffers[0],
-                    reinterpret_cast<LPVOID>(&Dx11Hook::HookedResizeBuffers),
-                    reinterpret_cast<LPVOID*>(&original_resize_buffers_)) == MH_OK) {
-                ++hooked_resize;
-            }
-        }
-        if (targets.resize_count >= 2 && targets.resize_buffers[1] != nullptr) {
-            if (MH_CreateHook(
-                    targets.resize_buffers[1],
-                    reinterpret_cast<LPVOID>(&Dx11Hook::HookedResizeBuffersAlt),
-                    reinterpret_cast<LPVOID*>(&original_resize_buffers_alt_)) == MH_OK) {
-                ++hooked_resize;
-            }
+        for (size_t i = 0; i < targets.resize_count; ++i) {
+            try_install_hook(HookKind::Resize, targets.resize_buffers[i], false);
         }
 
         // 2. Hook user32.dll!SetCursorPos and user32.dll!ClipCursor so ETS2/ATS cannot
@@ -466,32 +670,194 @@ void Dx11Hook::WorkerThreadProc() {
         const MH_STATUS enable_st = MH_EnableHook(MH_ALL_HOOKS);
         if (enable_st == MH_OK) {
             hook_installed_.store(true);
+
+            // Snapshot post-enable prologues for integrity checking & late hook recovery
+            std::string target_summary;
+            for (auto& rec : hooked_records) {
+                rec.has_post = SafeReadMemoryBytes(rec.target, rec.post_bytes, sizeof(rec.post_bytes));
+                if (rec.kind == HookKind::Present || rec.kind == HookKind::Present1) {
+                    if (!target_summary.empty()) target_summary.append(", ");
+                    target_summary.append(rec.kind == HookKind::Present ? "P[" : "P1[");
+                    target_summary.append(std::to_string(rec.slot));
+                    target_summary.append("]=");
+                    target_summary.append(FormatAddressModuleOffset(rec.target));
+                }
+            }
+
             core::Logger::Instance().Info(
                 "DX11",
                 "Overlay hooks installed (Present=" + std::to_string(hooked_present) +
                     ", Present1=" + std::to_string(hooked_present1) +
                     ", ResizeBuffers=" + std::to_string(hooked_resize) +
                     ", DirectInput8=" + (dinput_hooked ? "ok" : "skipped") +
+                    ", targets=[" + target_summary + "]" +
                     ", dxgi=" + GetLoadedModulePathUtf8(L"dxgi.dll") +
                     ", d3d11=" + GetLoadedModulePathUtf8(L"d3d11.dll") + ")");
 
-            // Diagnostic watchdog: wait 15s and warn once if zero Present/Present1 frames arrive
-            // (immediately reveals OpenGL/Vulkan/DX12 or proxy wrapper conflicts in user logs).
-            for (int i = 0; i < 75 && !stop_requested_.load(); ++i) {
-                if (present_calls_.load() > 0) {
-                    break;
+            auto wait_for_frames = [&](int iterations) {
+                for (int i = 0; i < iterations && !stop_requested_.load(); ++i) {
+                    if (present_calls_.load() > 0) {
+                        break;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(200));
                 }
-                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            };
+
+            auto run_recovery_pass = [&](int pass_num) {
+                if (stop_requested_.load() || present_calls_.load() > 0) {
+                    return;
+                }
+
+                // A. Check prologue integrity on tracked Present / Present1 hooks
+                const size_t initial_count = hooked_records.size();
+                for (size_t i = 0; i < initial_count; ++i) {
+                    if (stop_requested_.load() || present_calls_.load() > 0) {
+                        return;
+                    }
+                    HookedTargetRecord& rec = hooked_records[i];
+                    if (rec.kind != HookKind::Present && rec.kind != HookKind::Present1) {
+                        continue;
+                    }
+
+                    uint8_t cur_bytes[16] = {};
+                    if (!SafeReadMemoryBytes(rec.target, cur_bytes, sizeof(cur_bytes))) {
+                        continue;
+                    }
+                    if (!rec.has_post || std::memcmp(cur_bytes, rec.post_bytes, 5) == 0) {
+                        continue;
+                    }
+
+                    const std::string kind_name = (rec.kind == HookKind::Present) ? "Present" : "Present1";
+                    const std::string target_label = FormatAddressModuleOffset(rec.target);
+
+                    if (rec.has_pre && std::memcmp(cur_bytes, rec.pre_bytes, 5) == 0) {
+                        // Case A: Hook prologue was stripped/restored back to original bytes
+                        core::Logger::Instance().Warn(
+                            "DX11",
+                            "Recovery pass " + std::to_string(pass_num) + ": " + kind_name +
+                                " hook prologue stripped at " + target_label + " — re-hooking");
+                        MH_RemoveHook(rec.target);
+                        void* orig_raw = nullptr;
+                        LPVOID detour = get_detour(rec.kind, rec.slot);
+                        if (detour != nullptr && MH_CreateHook(rec.target, detour, &orig_raw) == MH_OK) {
+                            store_original(rec.kind, rec.slot, orig_raw);
+                            const MH_STATUS re_en_st = MH_EnableHook(rec.target);
+                            if (re_en_st == MH_OK) {
+                                rec.has_post = SafeReadMemoryBytes(rec.target, rec.post_bytes, sizeof(rec.post_bytes));
+                                core::Logger::Instance().Info(
+                                    "DX11",
+                                    "Recovery pass " + std::to_string(pass_num) + ": re-hooked " +
+                                        kind_name + " at " + target_label);
+                            } else {
+                                core::Logger::Instance().Warn(
+                                    "DX11",
+                                    "Recovery pass " + std::to_string(pass_num) + ": MH_EnableHook failed for " +
+                                        target_label + " (status=" + std::to_string(static_cast<int>(re_en_st)) + ")");
+                            }
+                        } else {
+                            core::Logger::Instance().Warn(
+                                "DX11",
+                                "Recovery pass " + std::to_string(pass_num) + ": failed to recreate " +
+                                    kind_name + " hook at " + target_label);
+                        }
+                    } else {
+                        // Case B: Overwritten by a third-party hook without chaining.
+                        // NEVER call MH_RemoveHook(rec.target) (would restore backup bytes and break HaulMP).
+                        core::Logger::Instance().Warn(
+                            "DX11",
+                            "Recovery pass " + std::to_string(pass_num) + ": " + kind_name +
+                                " prologue overwritten at " + target_label +
+                                " (post=" + FormatBytesHex(rec.post_bytes, 8) +
+                                ", cur=" + FormatBytesHex(cur_bytes, 8) + ")");
+                        void* jmp_dest = ResolveExternalJumpTarget(rec.target, cur_bytes);
+                        if (jmp_dest != nullptr && !is_already_hooked(jmp_dest)) {
+                            if (try_install_hook(rec.kind, jmp_dest, true)) {
+                                core::Logger::Instance().Info(
+                                    "DX11",
+                                    "Recovery pass " + std::to_string(pass_num) +
+                                        ": chain-recovered " + kind_name + " via external detour " +
+                                        FormatAddressModuleOffset(jmp_dest));
+                            }
+                        }
+                    }
+                }
+
+                // B. Late VTable re-extraction (captures swapchain wrappers initialized after t=4s)
+                ExtractedSwapChainTargets retry_targets{};
+                if (ExtractSwapChainVTables(retry_targets)) {
+                    for (size_t i = 0; i < retry_targets.present_count; ++i) {
+                        void* addr = retry_targets.present[i];
+                        if (!is_already_hooked(addr) && try_install_hook(HookKind::Present, addr, true)) {
+                            core::Logger::Instance().Info(
+                                "DX11",
+                                "Recovery pass " + std::to_string(pass_num) +
+                                    ": hooked late Present target " + FormatAddressModuleOffset(addr));
+                        }
+                    }
+                    for (size_t i = 0; i < retry_targets.present1_count; ++i) {
+                        void* addr = retry_targets.present1[i];
+                        if (!is_already_hooked(addr) && try_install_hook(HookKind::Present1, addr, true)) {
+                            core::Logger::Instance().Info(
+                                "DX11",
+                                "Recovery pass " + std::to_string(pass_num) +
+                                    ": hooked late Present1 target " + FormatAddressModuleOffset(addr));
+                        }
+                    }
+                    for (size_t i = 0; i < retry_targets.resize_count; ++i) {
+                        void* addr = retry_targets.resize_buffers[i];
+                        if (!is_already_hooked(addr) && try_install_hook(HookKind::Resize, addr, true)) {
+                            core::Logger::Instance().Info(
+                                "DX11",
+                                "Recovery pass " + std::to_string(pass_num) +
+                                    ": hooked late ResizeBuffers target " + FormatAddressModuleOffset(addr));
+                        }
+                    }
+                }
+            };
+
+            // Two-stage recovery while zero frames have arrived: 10s -> pass 1, +12s -> pass 2, +3s -> watchdog warn
+            wait_for_frames(50);
+            if (!stop_requested_.load() && present_calls_.load() == 0) {
+                run_recovery_pass(1);
+                wait_for_frames(60);
             }
             if (!stop_requested_.load() && present_calls_.load() == 0) {
+                run_recovery_pass(2);
+                wait_for_frames(15);
+            }
+
+            if (!stop_requested_.load() && present_calls_.load() == 0) {
+                std::string diag;
+                for (const auto& rec : hooked_records) {
+                    if (rec.kind != HookKind::Present && rec.kind != HookKind::Present1) {
+                        continue;
+                    }
+                    uint8_t cur_bytes[16] = {};
+                    const bool has_cur = SafeReadMemoryBytes(rec.target, cur_bytes, sizeof(cur_bytes));
+                    if (!diag.empty()) diag.append(" | ");
+                    diag.append(rec.kind == HookKind::Present ? "P[" : "P1[");
+                    diag.append(std::to_string(rec.slot));
+                    diag.append("]=");
+                    diag.append(FormatAddressModuleOffset(rec.target));
+                    diag.append(" pre=");
+                    diag.append(rec.has_pre ? FormatBytesHex(rec.pre_bytes, 8) : "unreadable");
+                    diag.append(" post=");
+                    diag.append(rec.has_post ? FormatBytesHex(rec.post_bytes, 8) : "unreadable");
+                    diag.append(" cur=");
+                    diag.append(has_cur ? FormatBytesHex(cur_bytes, 8) : "unreadable");
+                }
+
                 core::Logger::Instance().Warn(
                     "DX11",
-                    "No DX11 Present/Present1 frames received after 15s (dxgi=" +
+                    "No DX11 Present/Present1 frames received after 25s (dxgi=" +
                         GetLoadedModulePathUtf8(L"dxgi.dll") +
                         ", d3d11=" + GetLoadedModulePathUtf8(L"d3d11.dll") +
                         ", d3d12=" + GetLoadedModulePathUtf8(L"d3d12.dll") +
+                        ", d3d11on12=" + GetLoadedModulePathUtf8(L"d3d11on12.dll") +
                         ", opengl32=" + GetLoadedModulePathUtf8(L"opengl32.dll") +
-                        ", vulkan=" + GetLoadedModulePathUtf8(L"vulkan-1.dll") + ")");
+                        ", vulkan=" + GetLoadedModulePathUtf8(L"vulkan-1.dll") +
+                        ", overlays=" + CollectKnownOverlayModules() +
+                        ", hooks=[" + diag + "])");
             }
         } else {
             core::Logger::Instance().Error("DX11", "MH_EnableHook failed (status=" + std::to_string(static_cast<int>(enable_st)) + ")");
@@ -618,6 +984,97 @@ bool Dx11Hook::ExtractSwapChainVTables(ExtractedSwapChainTargets& out_targets) {
                 }
                 factory2->Release();
             }
+
+            // Pass C: CreateDXGIFactory2 export (some wrappers/overlays intercept CreateDXGIFactory2 separately)
+            using CreateDXGIFactory2Fn = HRESULT(WINAPI*)(UINT, REFIID, void**);
+            auto create_factory2 = dxgi_mod
+                ? reinterpret_cast<CreateDXGIFactory2Fn>(GetProcAddress(dxgi_mod, "CreateDXGIFactory2"))
+                : nullptr;
+            IDXGIFactory2* factory2_v2 = nullptr;
+            if (create_factory2 &&
+                SUCCEEDED(create_factory2(0, __uuidof(IDXGIFactory2), reinterpret_cast<void**>(&factory2_v2))) &&
+                factory2_v2 != nullptr) {
+                DXGI_SWAP_CHAIN_DESC1 scd1 = {};
+                scd1.Width = 2;
+                scd1.Height = 2;
+                scd1.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                scd1.SampleDesc.Count = 1;
+                scd1.SampleDesc.Quality = 0;
+                scd1.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+                scd1.BufferCount = 2;
+                scd1.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+                scd1.Scaling = DXGI_SCALING_STRETCH;
+                scd1.AlphaMode = DXGI_ALPHA_MODE_UNSPECIFIED;
+
+                IDXGISwapChain1* flip_sc2 = nullptr;
+                HRESULT hr_sc2 = factory2_v2->CreateSwapChainForHwnd(
+                    flip_device,
+                    dummy_hwnd,
+                    &scd1,
+                    nullptr,
+                    nullptr,
+                    &flip_sc2);
+                if (FAILED(hr_sc2)) {
+                    scd1.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+                    hr_sc2 = factory2_v2->CreateSwapChainForHwnd(
+                        flip_device,
+                        dummy_hwnd,
+                        &scd1,
+                        nullptr,
+                        nullptr,
+                        &flip_sc2);
+                }
+                if (SUCCEEDED(hr_sc2) && flip_sc2 != nullptr) {
+                    void** vtable = *reinterpret_cast<void***>(flip_sc2);
+                    AddUniqueTarget(out_targets.present, out_targets.present_count, vtable[8]);
+                    AddUniqueTarget(out_targets.resize_buffers, out_targets.resize_count, vtable[13]);
+                    AddUniqueTarget(out_targets.present1, out_targets.present1_count, vtable[22]);
+                    flip_sc2->Release();
+                }
+                factory2_v2->Release();
+            }
+
+            // Pass D: CreateDXGIFactory (v1) -> IDXGIFactory::CreateSwapChain (legacy DISCARD factory path)
+            using CreateDXGIFactoryFn = HRESULT(WINAPI*)(REFIID, void**);
+            auto create_factory = dxgi_mod
+                ? reinterpret_cast<CreateDXGIFactoryFn>(GetProcAddress(dxgi_mod, "CreateDXGIFactory"))
+                : nullptr;
+            IDXGIFactory* factory1 = nullptr;
+            if (create_factory &&
+                SUCCEEDED(create_factory(__uuidof(IDXGIFactory), reinterpret_cast<void**>(&factory1))) &&
+                factory1 != nullptr) {
+                DXGI_SWAP_CHAIN_DESC sd1 = {};
+                sd1.BufferCount = 1;
+                sd1.BufferDesc.Width = 2;
+                sd1.BufferDesc.Height = 2;
+                sd1.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                sd1.BufferDesc.RefreshRate.Numerator = 60;
+                sd1.BufferDesc.RefreshRate.Denominator = 1;
+                sd1.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+                sd1.OutputWindow = dummy_hwnd;
+                sd1.SampleDesc.Count = 1;
+                sd1.SampleDesc.Quality = 0;
+                sd1.Windowed = TRUE;
+                sd1.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+
+                IDXGISwapChain* legacy_sc = nullptr;
+                if (SUCCEEDED(factory1->CreateSwapChain(flip_device, &sd1, &legacy_sc)) && legacy_sc != nullptr) {
+                    void** vtable = *reinterpret_cast<void***>(legacy_sc);
+                    AddUniqueTarget(out_targets.present, out_targets.present_count, vtable[8]);
+                    AddUniqueTarget(out_targets.resize_buffers, out_targets.resize_count, vtable[13]);
+
+                    IDXGISwapChain1* sc1 = nullptr;
+                    if (SUCCEEDED(legacy_sc->QueryInterface(__uuidof(IDXGISwapChain1), reinterpret_cast<void**>(&sc1))) &&
+                        sc1 != nullptr) {
+                        void** vtable1 = *reinterpret_cast<void***>(sc1);
+                        AddUniqueTarget(out_targets.present1, out_targets.present1_count, vtable1[22]);
+                        sc1->Release();
+                    }
+                    legacy_sc->Release();
+                }
+                factory1->Release();
+            }
+
             if (flip_context) flip_context->Release();
             flip_device->Release();
         }
@@ -692,6 +1149,70 @@ bool Dx11Hook::ExtractSwapChainVTables(ExtractedSwapChainTargets& out_targets) {
         if (dummy_swap_chain != nullptr) dummy_swap_chain->Release();
         if (dummy_context != nullptr) dummy_context->Release();
         if (dummy_device != nullptr) dummy_device->Release();
+    }
+
+    // Pass E: Conditional DX12 SwapChain VTable probe ONLY if d3d12.dll is already loaded in the process
+    // (never calls LoadLibraryW(L"d3d12.dll")).
+    if (HMODULE d3d12_mod = GetModuleHandleW(L"d3d12.dll")) {
+        auto d3d12_create_device =
+            reinterpret_cast<PFN_D3D12_CREATE_DEVICE>(GetProcAddress(d3d12_mod, "D3D12CreateDevice"));
+        HMODULE dxgi_mod = GetModuleHandleW(L"dxgi.dll");
+        using CreateDXGIFactory1Fn = HRESULT(WINAPI*)(REFIID, void**);
+        auto create_factory1 = dxgi_mod
+            ? reinterpret_cast<CreateDXGIFactory1Fn>(GetProcAddress(dxgi_mod, "CreateDXGIFactory1"))
+            : nullptr;
+
+        if (d3d12_create_device != nullptr && create_factory1 != nullptr) {
+            ID3D12Device* d12_device = nullptr;
+            if (SUCCEEDED(d3d12_create_device(
+                    nullptr,
+                    D3D_FEATURE_LEVEL_11_0,
+                    IID_PPV_ARGS(&d12_device))) &&
+                d12_device != nullptr) {
+                D3D12_COMMAND_QUEUE_DESC qdesc = {};
+                qdesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+                qdesc.Flags = D3D12_COMMAND_QUEUE_FLAG_NONE;
+
+                ID3D12CommandQueue* cmd_queue = nullptr;
+                if (SUCCEEDED(d12_device->CreateCommandQueue(&qdesc, IID_PPV_ARGS(&cmd_queue))) &&
+                    cmd_queue != nullptr) {
+                    IDXGIFactory2* factory2 = nullptr;
+                    if (SUCCEEDED(create_factory1(__uuidof(IDXGIFactory2), reinterpret_cast<void**>(&factory2))) &&
+                        factory2 != nullptr) {
+                        DXGI_SWAP_CHAIN_DESC1 scd1 = {};
+                        scd1.Width = 2;
+                        scd1.Height = 2;
+                        scd1.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                        scd1.SampleDesc.Count = 1;
+                        scd1.SampleDesc.Quality = 0;
+                        scd1.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+                        scd1.BufferCount = 2;
+                        scd1.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+                        scd1.Scaling = DXGI_SCALING_STRETCH;
+                        scd1.AlphaMode = DXGI_ALPHA_MODE_UNSPECIFIED;
+
+                        IDXGISwapChain1* d12_sc = nullptr;
+                        if (SUCCEEDED(factory2->CreateSwapChainForHwnd(
+                                cmd_queue,
+                                dummy_hwnd,
+                                &scd1,
+                                nullptr,
+                                nullptr,
+                                &d12_sc)) &&
+                            d12_sc != nullptr) {
+                            void** vtable = *reinterpret_cast<void***>(d12_sc);
+                            AddUniqueTarget(out_targets.present, out_targets.present_count, vtable[8]);
+                            AddUniqueTarget(out_targets.resize_buffers, out_targets.resize_count, vtable[13]);
+                            AddUniqueTarget(out_targets.present1, out_targets.present1_count, vtable[22]);
+                            d12_sc->Release();
+                        }
+                        factory2->Release();
+                    }
+                    cmd_queue->Release();
+                }
+                d12_device->Release();
+            }
+        }
     }
 
     DestroyWindow(dummy_hwnd);
@@ -1256,85 +1777,63 @@ void Dx11Hook::RenderOverlayForSwapChain(IDXGISwapChain* swap_chain, const char*
     }
 }
 
-HRESULT STDMETHODCALLTYPE Dx11Hook::HookedPresent(IDXGISwapChain* swap_chain, UINT sync_interval, UINT flags) {
+void Dx11Hook::HandleResizeBuffers(IDXGISwapChain* swap_chain) {
+    if (active_swap_chain_ == nullptr || swap_chain == active_swap_chain_) {
+        try {
+            nismara::ui::WebSurfaceBridge::Instance().ReleaseD3DResources();
+            CleanupRenderTarget();
+        } catch (...) {}
+    }
+}
+
+template <size_t Slot>
+HRESULT STDMETHODCALLTYPE Dx11Hook::HookedPresentSlot(IDXGISwapChain* swap_chain, UINT sync_interval, UINT flags) {
+    static constexpr const char* kSourceNames[kMaxHookSlots] = {
+        "Present", "Present(slot1)", "Present(slot2)", "Present(slot3)"
+    };
     auto& self = Dx11Hook::Instance();
-    if (self.shutting_down_.load() || self.original_present_ == nullptr) {
-        return (self.original_present_ != nullptr)
-            ? SafeCallPresent(self.original_present_, swap_chain, sync_interval, flags)
-            : S_OK;
+    PresentFn orig = self.original_present_[Slot].load(std::memory_order_acquire);
+    if (self.shutting_down_.load() || orig == nullptr) {
+        return (orig != nullptr) ? SafeCallPresent(orig, swap_chain, sync_interval, flags) : S_OK;
     }
     if ((flags & DXGI_PRESENT_TEST) == 0 && !g_in_present_hook) {
         g_in_present_hook = true;
-        self.RenderOverlayForSwapChain(swap_chain, "Present");
-        const HRESULT hr = SafeCallPresent(self.original_present_, swap_chain, sync_interval, flags);
+        self.RenderOverlayForSwapChain(swap_chain, kSourceNames[Slot]);
+        const HRESULT hr = SafeCallPresent(orig, swap_chain, sync_interval, flags);
         g_in_present_hook = false;
         return hr;
     }
-    return SafeCallPresent(self.original_present_, swap_chain, sync_interval, flags);
+    return SafeCallPresent(orig, swap_chain, sync_interval, flags);
 }
 
-HRESULT STDMETHODCALLTYPE Dx11Hook::HookedPresentAlt(IDXGISwapChain* swap_chain, UINT sync_interval, UINT flags) {
-    auto& self = Dx11Hook::Instance();
-    if (self.shutting_down_.load() || self.original_present_alt_ == nullptr) {
-        return (self.original_present_alt_ != nullptr)
-            ? SafeCallPresent(self.original_present_alt_, swap_chain, sync_interval, flags)
-            : S_OK;
-    }
-    if ((flags & DXGI_PRESENT_TEST) == 0 && !g_in_present_hook) {
-        g_in_present_hook = true;
-        self.RenderOverlayForSwapChain(swap_chain, "Present(alt)");
-        const HRESULT hr = SafeCallPresent(self.original_present_alt_, swap_chain, sync_interval, flags);
-        g_in_present_hook = false;
-        return hr;
-    }
-    return SafeCallPresent(self.original_present_alt_, swap_chain, sync_interval, flags);
-}
-
-HRESULT STDMETHODCALLTYPE Dx11Hook::HookedPresent1(
+template <size_t Slot>
+HRESULT STDMETHODCALLTYPE Dx11Hook::HookedPresent1Slot(
     IDXGISwapChain1* swap_chain,
     UINT sync_interval,
     UINT present_flags,
     const DXGI_PRESENT_PARAMETERS* present_params) {
+    static constexpr const char* kSourceNames[kMaxHookSlots] = {
+        "Present1", "Present1(slot1)", "Present1(slot2)", "Present1(slot3)"
+    };
     auto& self = Dx11Hook::Instance();
-    if (self.shutting_down_.load() || self.original_present1_ == nullptr) {
-        return (self.original_present1_ != nullptr)
-            ? SafeCallPresent1(self.original_present1_, swap_chain, sync_interval, present_flags, present_params)
+    Present1Fn orig = self.original_present1_[Slot].load(std::memory_order_acquire);
+    if (self.shutting_down_.load() || orig == nullptr) {
+        return (orig != nullptr)
+            ? SafeCallPresent1(orig, swap_chain, sync_interval, present_flags, present_params)
             : S_OK;
     }
     if ((present_flags & DXGI_PRESENT_TEST) == 0 && !g_in_present_hook) {
         g_in_present_hook = true;
-        self.RenderOverlayForSwapChain(swap_chain, "Present1");
-        const HRESULT hr =
-            SafeCallPresent1(self.original_present1_, swap_chain, sync_interval, present_flags, present_params);
+        self.RenderOverlayForSwapChain(swap_chain, kSourceNames[Slot]);
+        const HRESULT hr = SafeCallPresent1(orig, swap_chain, sync_interval, present_flags, present_params);
         g_in_present_hook = false;
         return hr;
     }
-    return SafeCallPresent1(self.original_present1_, swap_chain, sync_interval, present_flags, present_params);
+    return SafeCallPresent1(orig, swap_chain, sync_interval, present_flags, present_params);
 }
 
-HRESULT STDMETHODCALLTYPE Dx11Hook::HookedPresent1Alt(
-    IDXGISwapChain1* swap_chain,
-    UINT sync_interval,
-    UINT present_flags,
-    const DXGI_PRESENT_PARAMETERS* present_params) {
-    auto& self = Dx11Hook::Instance();
-    if (self.shutting_down_.load() || self.original_present1_alt_ == nullptr) {
-        return (self.original_present1_alt_ != nullptr)
-            ? SafeCallPresent1(self.original_present1_alt_, swap_chain, sync_interval, present_flags, present_params)
-            : S_OK;
-    }
-    if ((present_flags & DXGI_PRESENT_TEST) == 0 && !g_in_present_hook) {
-        g_in_present_hook = true;
-        self.RenderOverlayForSwapChain(swap_chain, "Present1(alt)");
-        const HRESULT hr =
-            SafeCallPresent1(self.original_present1_alt_, swap_chain, sync_interval, present_flags, present_params);
-        g_in_present_hook = false;
-        return hr;
-    }
-    return SafeCallPresent1(self.original_present1_alt_, swap_chain, sync_interval, present_flags, present_params);
-}
-
-HRESULT STDMETHODCALLTYPE Dx11Hook::HookedResizeBuffers(
+template <size_t Slot>
+HRESULT STDMETHODCALLTYPE Dx11Hook::HookedResizeBuffersSlot(
     IDXGISwapChain* swap_chain,
     UINT buffer_count,
     UINT width,
@@ -1342,52 +1841,43 @@ HRESULT STDMETHODCALLTYPE Dx11Hook::HookedResizeBuffers(
     DXGI_FORMAT new_format,
     UINT swap_chain_flags) {
     auto& self = Dx11Hook::Instance();
-    if (self.active_swap_chain_ == nullptr || swap_chain == self.active_swap_chain_) {
-        try {
-            nismara::ui::WebSurfaceBridge::Instance().ReleaseD3DResources();
-            self.CleanupRenderTarget();
-        } catch (...) {}
-    }
+    self.HandleResizeBuffers(swap_chain);
 
-    if (self.original_resize_buffers_ != nullptr) {
-        return SafeCallResizeBuffers(
-            self.original_resize_buffers_,
-            swap_chain,
-            buffer_count,
-            width,
-            height,
-            new_format,
-            swap_chain_flags);
+    ResizeBuffersFn orig = self.original_resize_buffers_[Slot].load(std::memory_order_acquire);
+    if (orig != nullptr) {
+        return SafeCallResizeBuffers(orig, swap_chain, buffer_count, width, height, new_format, swap_chain_flags);
     }
     return S_OK;
 }
 
-HRESULT STDMETHODCALLTYPE Dx11Hook::HookedResizeBuffersAlt(
-    IDXGISwapChain* swap_chain,
-    UINT buffer_count,
-    UINT width,
-    UINT height,
-    DXGI_FORMAT new_format,
-    UINT swap_chain_flags) {
-    auto& self = Dx11Hook::Instance();
-    if (self.active_swap_chain_ == nullptr || swap_chain == self.active_swap_chain_) {
-        try {
-            nismara::ui::WebSurfaceBridge::Instance().ReleaseD3DResources();
-            self.CleanupRenderTarget();
-        } catch (...) {}
+Dx11Hook::PresentFn Dx11Hook::GetPresentDetourForSlot(size_t slot) {
+    switch (slot) {
+        case 0: return &Dx11Hook::HookedPresentSlot<0>;
+        case 1: return &Dx11Hook::HookedPresentSlot<1>;
+        case 2: return &Dx11Hook::HookedPresentSlot<2>;
+        case 3: return &Dx11Hook::HookedPresentSlot<3>;
+        default: return nullptr;
     }
+}
 
-    if (self.original_resize_buffers_alt_ != nullptr) {
-        return SafeCallResizeBuffers(
-            self.original_resize_buffers_alt_,
-            swap_chain,
-            buffer_count,
-            width,
-            height,
-            new_format,
-            swap_chain_flags);
+Dx11Hook::Present1Fn Dx11Hook::GetPresent1DetourForSlot(size_t slot) {
+    switch (slot) {
+        case 0: return &Dx11Hook::HookedPresent1Slot<0>;
+        case 1: return &Dx11Hook::HookedPresent1Slot<1>;
+        case 2: return &Dx11Hook::HookedPresent1Slot<2>;
+        case 3: return &Dx11Hook::HookedPresent1Slot<3>;
+        default: return nullptr;
     }
-    return S_OK;
+}
+
+Dx11Hook::ResizeBuffersFn Dx11Hook::GetResizeBuffersDetourForSlot(size_t slot) {
+    switch (slot) {
+        case 0: return &Dx11Hook::HookedResizeBuffersSlot<0>;
+        case 1: return &Dx11Hook::HookedResizeBuffersSlot<1>;
+        case 2: return &Dx11Hook::HookedResizeBuffersSlot<2>;
+        case 3: return &Dx11Hook::HookedResizeBuffersSlot<3>;
+        default: return nullptr;
+    }
 }
 
 } // namespace nismara::hooks
